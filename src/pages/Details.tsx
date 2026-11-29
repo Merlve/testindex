@@ -640,9 +640,10 @@ function IntentPlayerModal({
                 <p>
                   download mpvRx{' '}
                   <a 
-                    href="https://mpvrx.vercel.app" 
+                    href="https://github.com/Riteshp2001/mpvRx/releases/download/v3.2.0/mpvRx-arm64-v8a-v3.2.0.apk" 
                     target="_blank" 
                     rel="noopener noreferrer"
+                    download
                     className="underline not-italic font-medium"
                     style={{ color: 'var(--details-accent, #a855f7)' }}
                   >
