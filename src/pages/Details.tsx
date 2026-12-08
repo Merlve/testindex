@@ -2985,6 +2985,11 @@ export default function Details() {
     }
     root.setAttribute('data-details-active', 'true');
 
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta && activeBg) {
+      themeMeta.setAttribute('content', activeBg);
+    }
+
     return () => {
       root.style.removeProperty('--details-accent');
       root.style.removeProperty('--details-glow');
@@ -2993,13 +2998,16 @@ export default function Details() {
       root.style.removeProperty('--details-text-primary');
       root.style.removeProperty('--details-dominant');
       root.removeAttribute('data-details-active');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', root.classList.contains('dark') ? '#08080a' : '#fffcf9');
+      }
     };
   }, [activeAccent, activeGlow, activeBg, activeBorder, activeTextPrimary, colorPalette?.hex]);
 
   if (loading) {
     return (
       <div 
-        className="details-page-root relative min-h-[100dvh]"
+        className="details-page-root relative w-full overflow-x-clip min-h-[100dvh]"
         style={{
           backgroundColor: 'var(--details-bg)',
           color: 'var(--details-text-primary)',
@@ -3041,7 +3049,7 @@ export default function Details() {
 
   return (
     <div 
-      className="details-page-root min-h-[100dvh] pb-24 relative"
+      className="details-page-root w-full overflow-x-clip min-h-[100dvh] pb-24 relative"
       style={{
         backgroundColor: 'var(--details-bg)',
         color: 'var(--details-text-primary)',
@@ -3143,14 +3151,15 @@ export default function Details() {
 
       {/* Hero Backdrop Container */}
       <div 
-        className="absolute top-0 left-0 w-full h-[var(--backdrop-h)] overflow-hidden z-0 pointer-events-none"
+        className="absolute top-0 inset-x-0 h-[var(--backdrop-h)] overflow-hidden z-0 pointer-events-none"
+        style={{ backgroundColor: 'var(--details-bg)' }}
       >
         <div className="absolute inset-0 w-full h-full overflow-hidden">
           {(backdropUrl || posterUrl) && (
             <img 
               src={backdropUrl || posterUrl} 
               alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || name} 
-              className="w-full h-full object-cover object-center sm:object-top opacity-85 pointer-events-none transition-opacity duration-700"
+              className="w-full h-full object-cover object-center sm:object-top opacity-85 scale-[1.01] pointer-events-none transition-opacity duration-700"
               onError={(e) => {
                 const currentSrc = (e.currentTarget as HTMLImageElement).src;
                 const target = backdropUrl || posterUrl;
@@ -3163,7 +3172,7 @@ export default function Details() {
 
           {/* Seamless blend overlay into the solid adaptive background */}
           <div 
-            className="absolute inset-0 pointer-events-none transition-colors duration-700" 
+            className="absolute inset-x-0 top-0 -bottom-px pointer-events-none transition-colors duration-700" 
             style={{
               background: isDarkMode
                 ? `linear-gradient(to bottom, transparent 35%, rgba(0,0,0,0.45) 70%, var(--details-bg) 100%)`
@@ -3423,7 +3432,7 @@ export default function Details() {
 
         {/* Cast & Crew Section (Deferred loading: 1 Director first + maximum 5 actors) */}
         {castAndCrew.length > 0 ? (
-          <div className="w-full max-w-4xl pt-1.5 pb-3 text-left">
+          <div className="w-full min-w-0 max-w-4xl pt-1.5 pb-3 text-left">
             <h3 
               className="text-lg sm:text-xl font-bold tracking-tight mb-3 px-1"
               style={{ color: 'var(--details-text-primary)' }}

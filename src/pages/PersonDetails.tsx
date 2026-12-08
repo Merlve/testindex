@@ -163,7 +163,7 @@ const PersonDetails = () => {
 
   return (
     <div 
-      className="person-details-root details-page-root min-h-[100dvh] pb-24 relative"
+      className="person-details-root details-page-root w-full overflow-x-clip min-h-[100dvh] pb-24 relative"
       style={{
         backgroundColor: 'var(--details-bg)',
         color: 'var(--details-text-primary)',

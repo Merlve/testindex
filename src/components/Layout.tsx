@@ -317,7 +317,7 @@ export default function Layout() {
   });
 
   return (
-    <div className="min-h-[100dvh] flex flex-col bg-[#fffcf9] dark:bg-[#08080a] text-gray-900 dark:text-gray-100 font-sans">
+    <div className={`min-h-[100dvh] w-full max-w-full overflow-x-clip flex flex-col text-gray-900 dark:text-gray-100 font-sans ${isImmersiveDetails ? 'bg-[var(--details-bg,#fffcf9)] dark:bg-[var(--details-bg,#08080a)]' : 'bg-[#fffcf9] dark:bg-[#08080a]'}`}>
 
       {/* Floating Top Nav (Hidden on details and person/actor pages in favor of dedicated immersive glass buttons) */}
       {!isImmersiveDetails && (
@@ -476,7 +476,7 @@ export default function Layout() {
       </aside>
 
       {/* Main Content */}
-      <main ref={mainRef} className={`flex-1 w-full relative bg-[#fffcf9] dark:bg-[#08080a] ${isImmersiveDetails ? 'pt-0' : 'pt-16'}`}>
+      <main ref={mainRef} className={`flex-1 w-full min-w-0 overflow-x-clip relative ${isImmersiveDetails ? 'pt-0 bg-[var(--details-bg,#fffcf9)] dark:bg-[var(--details-bg,#08080a)]' : 'pt-16 bg-[#fffcf9] dark:bg-[#08080a]'}`}>
         <ScrollRestorer 
           scrollKey={location.key} 
           locationPathAndSearch={location.pathname + location.search} 
@@ -490,7 +490,7 @@ export default function Layout() {
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.4, ease: "easeOut" }}
-            className="w-full min-h-full"
+            className="w-full min-w-0 min-h-full overflow-x-clip"
           >
             {outlet}
           </motion.div>

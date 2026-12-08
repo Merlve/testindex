@@ -45,6 +45,9 @@
 
 html, body, #root {
   min-height: 100dvh;
+  width: 100%;
+  max-width: 100%;
+  overflow-x: clip;
 }
 
 body {
@@ -52,6 +55,12 @@ body {
 }
 .dark body {
   background-color: #08080a;
+}
+
+html[data-details-active="true"],
+html[data-details-active="true"] body,
+html[data-details-active="true"] #root {
+  background-color: var(--details-bg) !important;
 }
 
 /* Device Hardware Acceleration & WebKit/iOS Optimizations */
