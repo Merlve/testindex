@@ -19,6 +19,8 @@ export default defineConfig(() => {
       allowedHosts: true as const,
     },
     build: {
+      outDir: 'dist',
+      emptyOutDir: true,
       chunkSizeWarningLimit: 2500,
       rollupOptions: {
         output: {

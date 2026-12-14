@@ -383,14 +383,20 @@ export default function Collection() {
       if (res.data?.code === 200) {
         const content = res.data.data.content || [];
         const formattedLocals = content.slice(0, 15).map((loc: any, idx: number) => {
-          const category = loc.parent?.split('/').pop() || 'Movies';
+          const parentSegments = (loc.parent || '').split('/').filter(Boolean);
+          const topCategory = parentSegments[0]?.toLowerCase() === 'home'
+            ? (parentSegments[1] || parentSegments[parentSegments.length - 1] || 'MOVIES')
+            : (parentSegments[parentSegments.length - 1] || 'MOVIES');
+          const isTvCat =
+            ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(topCategory.toUpperCase()) ||
+            /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(loc.parent || '');
           return {
             id: `loc_${loc.name}_${idx}`,
             name: loc.name,
             title: loc.name.replace(/\.[^/.]+$/, ''),
             parentPath: loc.parent,
-            category: category,
-            mediaType: category.toLowerCase().includes('series') ? 'tv' : 'movie',
+            category: topCategory,
+            mediaType: isTvCat ? 'tv' : 'movie',
             overview: 'Available on local library'
           };
         });
@@ -997,6 +1003,19 @@ export default function Collection() {
               const shouldDim = dimWatched && watched;
               const collectionIdx = collection.items.indexOf(item);
               
+              const normalizedParent = item.parentPath || `/home/${item.category || 'MOVIES'}`;
+              const parentSegments = normalizedParent.replace(/^\/+/, '').split('/').filter(Boolean);
+              const inferredCategory =
+                (parentSegments[0]?.toLowerCase() === 'home' ? parentSegments[1] : parentSegments[0]) ||
+                item.category ||
+                'MOVIES';
+              const catUpper = inferredCategory.toUpperCase();
+              const isTvCat =
+                ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(catUpper) ||
+                /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(catUpper);
+              const isItemTv = item.mediaType ? item.mediaType === 'tv' : isTvCat;
+              const numericTmdbId = /^\d+$/.test(String(item.id || '')) ? Number(item.id) : undefined;
+
               return (
                 <div 
                   key={item.id ? `${item.id}_${index}` : `${item.name}_${index}`} 
@@ -1008,22 +1027,30 @@ export default function Collection() {
                       title: item.title,
                       poster_path: item.posterPath,
                       backdrop_path: item.backdropPath,
-                      year: item.year
+                      year: item.year,
+                      parentPath: item.parentPath
                     }}
-                    category={item.category || 'Movies'}
-                    parentPath={item.parentPath || `/home/${item.category || 'Movies'}`}
+                    category={inferredCategory}
+                    parentPath={normalizedParent}
                     className={viewMode === 'grid' ? "w-full" : ""}
                     viewMode={viewMode}
                     tmdbData={item.posterPath ? {
+                      ...(numericTmdbId ? { id: numericTmdbId } : {}),
                       poster_path: item.posterPath,
                       backdrop_path: item.backdropPath,
-                      title: item.title,
-                      name: item.name,
+                      ...(isItemTv
+                        ? {
+                            name: item.title || item.name,
+                            media_type: 'tv',
+                            first_air_date: item.year ? `${item.year}-01-01` : undefined,
+                          }
+                        : {
+                            title: item.title || item.name,
+                            media_type: 'movie',
+                            release_date: item.year ? `${item.year}-01-01` : undefined,
+                          }),
                       vote_average: item.rating,
                       overview: item.overview,
-                      media_type: item.mediaType,
-                      release_date: item.year ? `${item.year}-01-01` : undefined,
-                      first_air_date: item.year ? `${item.year}-01-01` : undefined
                     } : undefined}
                     onRemove={isAuthorOrAdmin ? () => setRemoveItemConfirm({ item, index: collectionIdx }) : undefined}
                     removeTitle={`Remove ${item.title || item.name} from collection`}

@@ -1188,7 +1188,7 @@ export default function Details() {
   const pathParts = fullPath ? fullPath.split('/') : [];
   const name = pathParts[pathParts.length - 1] || '';
   const category = (pathParts[1] || '').toUpperCase();
-  const isMovieCategory = category === 'MOVIES';
+  const isMovieCategory = category === 'MOVIES' || category === 'MOVIE' || /\bmovies?\b/i.test(category);
   const [actualPathOverride, setActualPathOverride] = useState<string | null>(null);
 
   const { token, user } = useAuth();
@@ -1545,14 +1545,20 @@ export default function Details() {
   }, [tmdb, name]);
 
   // Determine if media is a TV show, Anime, KDrama, Series, etc.
-  const isTvMedia = !isMovieCategory || 
-    tmdb?.media_type === 'tv' || 
-    Boolean(tmdb?.first_air_date) || 
-    Boolean(tmdb?.seasons) || 
-    Boolean(tmdb?.number_of_seasons) || 
-    Boolean(tmdb?.name && !tmdb?.title) ||
+  const isExplicitTvCategory =
     ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(category) ||
     /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(category);
+  const isExplicitMovieTmdb =
+    tmdb?.media_type === 'movie' ||
+    ((Boolean(tmdb?.title) || Boolean(tmdb?.release_date)) && !tmdb?.first_air_date && !tmdb?.seasons && !tmdb?.number_of_seasons);
+  const isTvMedia =
+    tmdb?.media_type === 'tv' ||
+    Boolean(tmdb?.first_air_date) ||
+    Boolean(tmdb?.seasons) ||
+    Boolean(tmdb?.number_of_seasons) ||
+    Boolean(tmdb?.name && !tmdb?.title) ||
+    isExplicitTvCategory ||
+    (!isMovieCategory && !isExplicitMovieTmdb);
 
   // Fetch and revalidate TMDB data to ensure latest server overrides (custom titles, logos, etc.) reflect for all users
   useEffect(() => {
@@ -1578,7 +1584,23 @@ export default function Details() {
           if (res.data && (res.data.poster_path || res.data._overridden || res.data.title || res.data.name || res.data.custom_title || res.data._customTitle)) {
             queryClient.setQueryData(tmdbQueryKey, res.data);
             setTmdb((prev: any) => {
+              const incomingIsMovie =
+                res.data.media_type === 'movie' ||
+                ((Boolean(res.data.title) || Boolean(res.data.release_date)) && !res.data.first_air_date && !res.data.seasons && !res.data.number_of_seasons);
+              const incomingIsTv =
+                res.data.media_type === 'tv' ||
+                Boolean(res.data.first_air_date) ||
+                Boolean(res.data.seasons) ||
+                Boolean(res.data.number_of_seasons);
               const updated = { ...(prev || {}), ...res.data };
+              if (incomingIsMovie) {
+                delete updated.first_air_date;
+                delete updated.seasons;
+                delete updated.number_of_seasons;
+                if (!res.data.name) delete updated.name;
+              } else if (incomingIsTv) {
+                delete updated.release_date;
+              }
               const digitalDate = res.data.digital_release_date || prev?.digital_release_date || location.state?.item?.digitalReleaseDate || location.state?.item?.digital_release_date || location.state?.tmdbData?.digital_release_date;
               if (digitalDate) {
                 updated.digital_release_date = digitalDate;

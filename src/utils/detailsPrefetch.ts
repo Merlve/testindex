@@ -66,16 +66,21 @@ export function resolveDetailsPaths({
     : actualItemOpenlistPath;
 
   const catUpper = (category || '').toUpperCase();
-  const isMovieCategory = catUpper === 'MOVIES';
+  const isMovieCategory = catUpper === 'MOVIES' || catUpper === 'MOVIE' || /\bmovies?\b/i.test(catUpper);
+  const isExplicitTvCategory =
+    ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(catUpper) ||
+    /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(catUpper);
+  const isExplicitMovieTmdb =
+    tmdbData?.media_type === 'movie' ||
+    ((Boolean(tmdbData?.title) || Boolean(tmdbData?.release_date)) && !tmdbData?.first_air_date && !tmdbData?.seasons && !tmdbData?.number_of_seasons);
   const isTvMedia =
-    !isMovieCategory ||
     tmdbData?.media_type === 'tv' ||
     Boolean(tmdbData?.first_air_date) ||
     Boolean(tmdbData?.seasons) ||
     Boolean(tmdbData?.number_of_seasons) ||
     Boolean(tmdbData?.name && !tmdbData?.title) ||
-    ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(catUpper) ||
-    /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(catUpper);
+    isExplicitTvCategory ||
+    (!isMovieCategory && !isExplicitMovieTmdb);
 
   return {
     fullPath: computedFullPath,

@@ -2257,34 +2257,84 @@ app.get('/api/subtitles/download', async (req, res) => {
   }
 });
 
+const failedImageProxyCache = new Map<string, { status: number; expiresAt: number }>();
+
 app.get('/api/image-proxy', async (req, res) => {
   try {
-    const imageUrl = req.query.url as string;
+    const imageUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
     if (!imageUrl) {
       return res.status(400).json({ error: 'URL is required' });
     }
 
-    let response = await axios({
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(imageUrl);
+    } catch {
+      return res.status(400).json({ error: 'Invalid image URL' });
+    }
+
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      return res.status(400).json({ error: 'Unsupported URL protocol' });
+    }
+
+    const hostname = parsedUrl.hostname.toLowerCase();
+    if (
+      hostname === 'localhost' ||
+      hostname === '::1' ||
+      hostname === '0.0.0.0' ||
+      hostname.startsWith('127.') ||
+      hostname.startsWith('10.') ||
+      hostname.startsWith('192.168.') ||
+      hostname.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[0-1])\./.test(hostname)
+    ) {
+      return res.status(403).json({ error: 'Forbidden host' });
+    }
+
+    const cachedFailure = failedImageProxyCache.get(imageUrl);
+    if (cachedFailure && Date.now() < cachedFailure.expiresAt) {
+      return res.status(cachedFailure.status).json({ error: 'Image not available' });
+    }
+
+    const response = await axios({
       method: 'GET',
       url: imageUrl,
       responseType: 'arraybuffer',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
-        'Referer': imageUrl
+        ...(hostname.includes('tmdb.org') ? {} : { 'Referer': `${parsedUrl.origin}/` })
       },
-      timeout: 12000
-    });
+      timeout: 12000,
+      _quietRetry: true,
+      _maxSocketRetries: 1,
+      validateStatus: () => true
+    } as any);
 
-    const contentType = response.headers['content-type'] as string || 'image/jpeg';
-    
+    if (response.status >= 400) {
+      if (response.status === 404 || response.status === 410) {
+        failedImageProxyCache.set(imageUrl, { status: response.status, expiresAt: Date.now() + 5 * 60 * 1000 });
+        if (failedImageProxyCache.size > 500) {
+          const now = Date.now();
+          for (const [k, v] of failedImageProxyCache.entries()) {
+            if (now >= v.expiresAt) failedImageProxyCache.delete(k);
+          }
+        }
+      }
+      return res.status(response.status).json({ error: 'Image not available' });
+    }
+
+    const contentType = (response.headers['content-type'] as string) || 'image/jpeg';
     res.setHeader('Content-Type', contentType);
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-    res.send(response.data);
+    return res.send(response.data);
   } catch (err: any) {
-    console.error('[Image Proxy] Error:', err.message);
-    res.status(500).json({ error: 'Failed to fetch image' });
+    const status = err?.response?.status;
+    if (status && status >= 400) {
+      return res.status(status).json({ error: 'Image not available' });
+    }
+    return res.status(502).json({ error: 'Failed to fetch image' });
   }
 });
 
