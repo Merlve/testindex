@@ -3,7 +3,7 @@ import React, { useState, useEffect, useRef, memo } from 'react';
 import { createPortal } from 'react-dom';
 import { Link } from 'react-router';
 import axios from 'axios';
-import { Film, Edit3, Bookmark, BookmarkCheck, Eye, EyeOff, CheckCircle, Cloud, Star, Clock, ChevronRight } from 'lucide-react';
+import { Film, Edit3, Bookmark, BookmarkCheck, Eye, EyeOff, CheckCircle, Cloud, Star, Clock, ChevronRight, Trash2 } from 'lucide-react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { parseMediaName } from '../utils/nameParser';
 import { useAuth } from '../context/AuthContext';
@@ -101,7 +101,9 @@ const ItemCard = function ItemCard({
   viewMode = 'grid', 
   tmdbData,
   addedAt,
-  rank
+  rank,
+  onRemove,
+  removeTitle
 }: { 
   item: any, 
   category: string, 
@@ -110,7 +112,9 @@ const ItemCard = function ItemCard({
   viewMode?: 'grid' | 'list', 
   tmdbData?: any,
   addedAt?: number | string,
-  rank?: number
+  rank?: number,
+  onRemove?: (e: React.MouseEvent) => void,
+  removeTitle?: string
 }) {
   const [tmdb, setTmdb] = useState<any>(tmdbData || null);
   const { user, token } = useAuth();
@@ -447,6 +451,25 @@ const ItemCard = function ItemCard({
           </button>
         )}
 
+        {/* Remove from collection */}
+        {onRemove && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onRemove(e);
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            className="p-2 sm:p-2.5 rounded-xl bg-red-500/10 text-red-500 hover:bg-red-500 hover:text-white dark:bg-red-500/15 dark:text-red-400 dark:hover:bg-red-500 dark:hover:text-white border border-red-500/25 transition-all cursor-pointer"
+            title={removeTitle || 'Remove from collection'}
+            aria-label={removeTitle || 'Remove from collection'}
+          >
+            <Trash2 size={16} />
+          </button>
+        )}
+
         <ChevronRight size={18} className="text-gray-400 dark:text-gray-500 group-hover:text-purple-500 group-hover:translate-x-0.5 transition-all hidden md:block" />
       </div>
     </div>
@@ -546,19 +569,38 @@ const ItemCard = function ItemCard({
           ) : null}
         </div>
       </div>
-      <div className={isRanked ? 'w-32 sm:w-40 md:w-48' : ''}>
-        <h3 className="font-semibold truncate text-black dark:text-white text-[11px] sm:text-xs">
-          {item._rec && <span className="inline-block bg-purple-500/20 text-purple-400 text-[9px] px-1.5 py-0.5 rounded mr-2 align-middle font-bold">REC</span>}
-          {displayTitle}
-        </h3>
-        {item._jf?.addedText && (
-          <p className="font-bold text-yellow-500 truncate text-[10px] sm:text-xs">
-            {item._jf.addedText}
+      <div className={`${isRanked ? 'w-32 sm:w-40 md:w-48' : ''} flex items-start justify-between gap-1.5`}>
+        <div className="min-w-0 flex-1">
+          <h3 className="font-semibold truncate text-black dark:text-white text-[11px] sm:text-xs">
+            {item._rec && <span className="inline-block bg-purple-500/20 text-purple-400 text-[9px] px-1.5 py-0.5 rounded mr-2 align-middle font-bold">REC</span>}
+            {displayTitle}
+          </h3>
+          {item._jf?.addedText && (
+            <p className="font-bold text-yellow-500 truncate text-[10px] sm:text-xs">
+              {item._jf.addedText}
+            </p>
+          )}
+          <p className="truncate text-[10px] text-gray-600 dark:text-gray-400">
+            {!item._jf?.addedText && releaseYear}
           </p>
+        </div>
+        {onRemove && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onRemove(e);
+            }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onTouchStart={(e) => e.stopPropagation()}
+            className="shrink-0 p-1.5 rounded-lg bg-red-500/10 text-red-500 hover:bg-red-500 hover:text-white dark:bg-red-500/15 dark:text-red-400 dark:hover:bg-red-500 dark:hover:text-white border border-red-500/25 transition-all cursor-pointer"
+            title={removeTitle || 'Remove from collection'}
+            aria-label={removeTitle || 'Remove from collection'}
+          >
+            <Trash2 size={13} />
+          </button>
         )}
-        <p className="truncate text-[10px] text-gray-600 dark:text-gray-400">
-          {!item._jf?.addedText && releaseYear}
-        </p>
       </div>
       {item._jf && user === 'admin' && (
         <button

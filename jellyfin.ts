@@ -147,6 +147,56 @@ function extractResolution(jfItem: any): string | null {
 
 export function getLocalItems() { return recentlyAddedCache; }
 
+function isTransientUpstreamError(err: any): boolean {
+  const status = err?.response?.status;
+  if (status === 502 || status === 503 || status === 504 || status === 520 || status === 521 || status === 522 || status === 524) {
+    return true;
+  }
+  const msg = String(err?.message || err || '').toLowerCase();
+  return (
+    msg.includes('bad gateway') ||
+    msg.includes('gateway timeout') ||
+    msg.includes('service unavailable') ||
+    msg.includes('upstream') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('econnrefused') ||
+    msg.includes('enotfound') ||
+    msg.includes('socket') ||
+    msg.includes('not configured')
+  );
+}
+
+function formatUpstreamError(err: any): string {
+  const status = err?.response?.status;
+  const rawData = err?.response?.data;
+  let detail = '';
+  if (typeof rawData === 'string') {
+    detail = rawData.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+  } else if (rawData && typeof rawData === 'object') {
+    detail = String(rawData.message || rawData.error || rawData.Message || '').trim();
+  }
+  if (!detail) detail = String(err?.message || 'Upstream request failed');
+  return status ? `HTTP ${status}: ${detail}` : detail;
+}
+
+async function jellyfinGet(url: string, config: any, retries = 1): Promise<any> {
+  let lastErr: any;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      return await axios.get(url, config);
+    } catch (err: any) {
+      lastErr = err;
+      if (attempt < retries && isTransientUpstreamError(err)) {
+        await new Promise((r) => setTimeout(r, 1200 * (attempt + 1)));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
 export async function getRecentlyAdded(
   getOpenlistUrl: () => string,
   getOpenlistApiKey: () => string | undefined,
@@ -161,9 +211,9 @@ export async function getRecentlyAdded(
     await fetchAndMatchJellyfin(getOpenlistUrl, getOpenlistApiKey, basePath, jfOverrides);
   } else if ((now - lastFetchTime > 2.5 * 60 * 1000) && !isFetching) {
     fetchAndMatchJellyfin(getOpenlistUrl, getOpenlistApiKey, basePath, jfOverrides).catch(e => {
-       const msg = e.response?.status || e.message;
-       if (String(msg).includes('timeout')) {
-           console.warn('[Jellyfin] Auto-fetch skipped due to timeout (server took too long to respond).');
+       const msg = e?.message || e?.response?.status || 'Unknown error';
+       if (isTransientUpstreamError(e)) {
+           console.warn(`[Jellyfin] Auto-fetch skipped (${msg}); keeping ${recentlyAddedCache.length} cached items.`);
        } else {
            console.error('[Jellyfin] Auto-fetch error:', msg);
        }
@@ -408,18 +458,17 @@ async function fetchAndMatchJellyfin(
 
     // Route 1 (Jellyfin 12.x standard): GET /Items/Latest (groupItems: false to return individual episodes!)
     try {
-      const res = await axios.get(`${cleanUrl}/Items/Latest`, {
+      const res = await jellyfinGet(`${cleanUrl}/Items/Latest`, {
         params: {
           ...(userId ? { userId } : {}),
           includeItemTypes: "Movie,Episode",
           groupItems: false,
-          limit: 250,
+          limit: 120,
           fields: itemFields,
-          enableImages: true,
           api_key: apiKey
         },
         headers,
-        timeout: 60000
+        timeout: 35000
       });
       if (Array.isArray(res.data) && res.data.length > 0) {
         rawItems = res.data;
@@ -436,25 +485,25 @@ async function fetchAndMatchJellyfin(
       }
     } catch (e: any) {
       lastError = e;
-      console.warn(`[Jellyfin] /Items/Latest returned ${e.response?.status || e.message}; trying /Items route...`);
+      console.warn(`[Jellyfin] /Items/Latest returned ${formatUpstreamError(e)}; trying /Items route...`);
     }
 
     // Route 2 (Universal Jellyfin 12.x items query): GET /Items with sort by DateCreated descending
     if (!fetchSuccess) {
       try {
-        const res = await axios.get(`${cleanUrl}/Items`, {
+        const res = await jellyfinGet(`${cleanUrl}/Items`, {
           params: {
             ...(userId ? { userId } : {}),
             sortBy: "DateCreated",
             sortOrder: "Descending",
             recursive: true,
             includeItemTypes: "Movie,Episode",
-            limit: 250,
+            limit: 120,
             fields: itemFields,
             api_key: apiKey
           },
           headers,
-          timeout: 60000
+          timeout: 35000
         });
         if (Array.isArray(res.data) && res.data.length > 0) {
           rawItems = res.data;
@@ -468,23 +517,23 @@ async function fetchAndMatchJellyfin(
         }
       } catch (e: any) {
         lastError = e;
-        console.warn(`[Jellyfin] /Items returned ${e.response?.status || e.message}; checking legacy /Users route...`);
+        console.warn(`[Jellyfin] /Items returned ${formatUpstreamError(e)}; checking legacy /Users route...`);
       }
     }
 
     // Route 3 (Legacy Jellyfin 10.x/11.x fallback): GET /Users/{userId}/Items/Latest
     if (!fetchSuccess && userId) {
       try {
-        const res = await axios.get(`${cleanUrl}/Users/${userId}/Items/Latest`, {
+        const res = await jellyfinGet(`${cleanUrl}/Users/${userId}/Items/Latest`, {
           params: {
             includeItemTypes: "Movie,Episode",
             groupItems: false,
-            limit: 250,
+            limit: 120,
             fields: itemFields,
             api_key: apiKey
           },
           headers,
-          timeout: 60000
+          timeout: 35000
         });
         if (Array.isArray(res.data) && res.data.length > 0) {
           rawItems = res.data;
@@ -503,7 +552,7 @@ async function fetchAndMatchJellyfin(
 
     if (!fetchSuccess && rawItems.length === 0) {
       if (lastError) {
-        throw new Error(`Jellyfin API error: ${lastError?.response?.data?.message || lastError?.response?.data || lastError?.message || 'Failed to connect to Jellyfin server'}`);
+        throw new Error(`Jellyfin API error: ${formatUpstreamError(lastError)}`);
       }
     }
 

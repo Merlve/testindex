@@ -9,7 +9,6 @@ import LastWatchedCarousel from '../components/LastWatchedCarousel';
 import RecentlyAddedCarousel from '../components/RecentlyAddedCarousel';
 import TrendingCarousel from '../components/TrendingCarousel';
 import DigitalReleasesCarousel from '../components/DigitalReleasesCarousel';
-import GenresCarousel from '../components/GenresCarousel';
 import AnnouncementPill from '../components/AnnouncementPill';
 import { motion } from 'motion/react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -261,7 +260,6 @@ export default function Dashboard() {
         <TrendingCarousel categories={categories} />
         <DigitalReleasesCarousel categories={categories} />
         {renderedCategories}
-        <GenresCarousel />
       </div>
     </motion.div>
   );

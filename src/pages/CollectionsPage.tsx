@@ -76,7 +76,7 @@ export default function CollectionsPage() {
   // Filter & Search states
   const [activeTab, setActiveTab] = useState<'all' | 'Lists' | 'Franchises'>('all');
   const [searchQuery, setSearchQuery] = useState('');
-  const [authorFilter, setAuthorFilter] = useState<'all' | 'admin' | 'users'>('all');
+  const [authorFilter, setAuthorFilter] = useState<'all' | 'admin' | 'users'>('admin');
   const [sortBy, setSortBy] = useState<'top_voted' | 'most_recent' | 'alphabetical' | 'most_items'>('top_voted');
 
   // Modal State
@@ -224,10 +224,11 @@ export default function CollectionsPage() {
       }
 
       // Author filter
+      const isCreatedByAdmin = String(col.createdBy || '').trim().toLowerCase() === 'admin';
       if (authorFilter === 'admin') {
-        if (col.createdBy !== 'admin') return false;
+        if (!isCreatedByAdmin) return false;
       } else if (authorFilter === 'users') {
-        if (col.createdBy === 'admin') return false;
+        if (isCreatedByAdmin) return false;
       }
 
       return true;
@@ -429,8 +430,8 @@ export default function CollectionsPage() {
               onChange={(e: any) => setAuthorFilter(e.target.value)}
               className="px-3 py-1.5 text-xs rounded-xl bg-white dark:bg-neutral-900 border border-black/10 dark:border-white/10 text-black dark:text-white focus:outline-none focus:ring-2 focus:ring-purple-500 cursor-pointer"
             >
-              <option value="all">All Content</option>
               <option value="admin">Admin</option>
+              <option value="all">All Content</option>
               <option value="users">Users</option>
             </select>
 

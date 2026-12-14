@@ -30,24 +30,29 @@ import { spawn } from 'child_process';
 
 dns.setDefaultResultOrder('ipv4first');
 
-// Configure highly robust HTTP/HTTPS Keep-Alive agents to prevent stale socket hangs on VPS firewalls
+// Configure bounded HTTP/HTTPS Keep-Alive agents (LIFO avoids reusing oldest stale sockets; avoid Agent-level timeout which breaks Node 22 keep-alive pools)
 const httpAgent = new http.Agent({
   keepAlive: true,
-  keepAliveMsecs: 10000, // Send TCP Keep-Alive every 10s
-  timeout: 30000,       // Socket timeout
-  scheduling: 'fifo'
+  keepAliveMsecs: 10000,
+  maxSockets: 25,
+  maxFreeSockets: 10,
+  scheduling: 'lifo'
 });
 
 const httpsAgent = new https.Agent({
   keepAlive: true,
   keepAliveMsecs: 10000,
-  timeout: 30000,
-  scheduling: 'fifo'
+  maxSockets: 25,
+  maxFreeSockets: 10,
+  scheduling: 'lifo'
 });
+
+const noKeepAliveHttpAgent = new http.Agent({ keepAlive: false });
+const noKeepAliveHttpsAgent = new https.Agent({ keepAlive: false });
 
 axios.defaults.httpAgent = httpAgent;
 axios.defaults.httpsAgent = httpsAgent;
-axios.defaults.timeout = 30000; // 30s timeout instead of 60s
+axios.defaults.timeout = 30000;
 
 
 const logFile = path.join(process.cwd(), 'app-debug.log');
@@ -121,7 +126,11 @@ function markTokenInvalidated(config: any) {
     }
 }
 
-// Auto-retry outgoing Axios requests on HTTP 429 (rate limits) with exponential backoff
+function redactUrlSecrets(rawUrl: string): string {
+  return String(rawUrl || '').replace(/([?&](?:api_key|token|password|access_token|secret|key)=)[^&]+/gi, '$1***');
+}
+
+// Auto-retry outgoing Axios requests on HTTP 429 or transient gateway/socket failures (with non-keepalive fallback)
 axios.interceptors.response.use(
   response => {
       if (response.data && response.data.code === 401) {
@@ -137,10 +146,44 @@ axios.interceptors.response.use(
     if (error?.response?.status === 429 && config && (config._retryCount || 0) < 3) {
       config._retryCount = (config._retryCount || 0) + 1;
       const delay = config._retryCount * 1200;
-      console.warn(`[Server Axios] HTTP 429 Rate limited on ${config.url}. Retrying attempt ${config._retryCount}/3 in ${delay}ms...`);
       await new Promise(resolve => setTimeout(resolve, delay));
       return axios(config);
     }
+
+    const status = error?.response?.status;
+    const errMsg = String(error?.message || '');
+    const errCode = String(error?.code || '');
+    const isTransientGatewayStatus =
+      status === 502 || status === 503 || status === 504 ||
+      status === 520 || status === 521 || status === 522 || status === 524;
+    const isTransientSocketErr =
+      !error?.response &&
+      (errCode === 'ECONNRESET' ||
+       errCode === 'ETIMEDOUT' ||
+       errCode === 'ECONNABORTED' ||
+       errCode === 'EPIPE' ||
+       errCode === 'EAI_AGAIN' ||
+       errMsg.includes('socket') ||
+       errMsg.includes('timeout'));
+
+    const method = String(config?.method || 'get').toLowerCase();
+    const reqUrl = String(config?.url || '');
+    const isSafeReadRequest =
+      method === 'get' ||
+      (method === 'post' && /\/api\/fs\/(list|get|search)\b/.test(reqUrl));
+    const maxSocketRetries = typeof config?._maxSocketRetries === 'number' ? config._maxSocketRetries : 2;
+
+    if ((isTransientGatewayStatus || isTransientSocketErr) && isSafeReadRequest && config && (config._socketRetryCount || 0) < maxSocketRetries) {
+      config._socketRetryCount = (config._socketRetryCount || 0) + 1;
+      const delay = config._socketRetryCount * 1000;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      return axios({
+        ...config,
+        httpAgent: noKeepAliveHttpAgent,
+        httpsAgent: noKeepAliveHttpsAgent
+      });
+    }
+
     return Promise.reject(error);
   }
 );
@@ -269,7 +312,7 @@ function cacheMiddleware(ttlSeconds: number, isPrivate: boolean = true) {
 
     const originalJson = res.json.bind(res);
     res.json = ((body: any) => {
-      if (res.statusCode >= 200 && res.statusCode < 300 && (!body || body.code !== 401)) {
+      if (!res.locals?.skipApiCache && res.statusCode >= 200 && res.statusCode < 300 && (!body || body.code !== 401)) {
         apiCache.set(key, body, ttlSeconds);
         apiCache.set(normalKey, body, ttlSeconds);
         res.setHeader('Cache-Control', 'no-store');
@@ -726,8 +769,45 @@ async function saveLibraryIndex() {
 
 
 }
-let isFetchingLibrary = false;
-let libraryFetchPromise = null;
+let libraryFetchPromise: Promise<any[]> | null = null;
+
+async function fetchOpenlistDirectoryAll(openlistUrl: string, dirPath: string, token: string): Promise<any[]> {
+  try {
+    const subRes = await axios.post(
+      `${openlistUrl}/api/fs/list`,
+      { path: dirPath, password: "", page: 1, per_page: 0 },
+      { headers: { Authorization: token }, timeout: 12000, _maxSocketRetries: 0 } as any
+    );
+    if (subRes.data?.code === 200 && Array.isArray(subRes.data?.data?.content)) {
+      return subRes.data.data.content;
+    }
+  } catch (err: any) {
+    // Fall back immediately to smaller paginated requests when full-directory fetch triggers 502/504/timeout
+    const status = err?.response?.status;
+    const isGatewayOrTimeout = !status || status === 502 || status === 503 || status === 504 || String(err?.message || '').toLowerCase().includes('timeout');
+    if (!isGatewayOrTimeout) throw err;
+  }
+
+  const collected: any[] = [];
+  const PER_PAGE = 250;
+  let page = 1;
+  while (true) {
+    const pageRes = await axios.post(
+      `${openlistUrl}/api/fs/list`,
+      { path: dirPath, password: "", page, per_page: PER_PAGE },
+      { headers: { Authorization: token }, timeout: 25000 }
+    );
+    if (pageRes.data?.code !== 200) break;
+    const content = pageRes.data?.data?.content || [];
+    collected.push(...content);
+    const total = Number(pageRes.data?.data?.total || 0);
+    if (content.length < PER_PAGE || (total > 0 && collected.length >= total) || page >= 50) {
+      break;
+    }
+    page++;
+  }
+  return collected;
+}
 
 async function getLibraryIndex(token: string, forceRefresh = false) {
    if (!forceRefresh && libraryIndex.length > 0 && (Date.now() - libraryIndexLastUpdated < 15 * 60 * 1000)) {
@@ -737,27 +817,44 @@ async function getLibraryIndex(token: string, forceRefresh = false) {
        return libraryFetchPromise;
    }
 
+   const openlistUrl = getOpenlistUrl().replace(/\/$/, '');
+   if (!token || !openlistUrl) {
+       return libraryIndex;
+   }
+
    libraryFetchPromise = (async () => {
        try {
-            const openlistUrl = getOpenlistUrl().replace(/\/$/, '');
-            const res = await axios.post(`${openlistUrl}/api/fs/list`, { path: appConfig.basePath, password: "", page: 1, per_page: 0 }, { headers: { Authorization: token } });
-            if (res.data.code !== 200) return libraryIndex;
-            const dirs = (res.data.data?.content || []).filter((c: any) => c.is_dir).map((c: any) => c.name);
+            const res = await axios.post(
+                `${openlistUrl}/api/fs/list`,
+                { path: appConfig.basePath, password: "", page: 1, per_page: 0 },
+                { headers: { Authorization: token }, timeout: 25000 }
+            );
+            if (res.data?.code !== 200) return libraryIndex;
+            const dirs: string[] = (res.data.data?.content || []).filter((c: any) => c.is_dir).map((c: any) => c.name);
             
-            const catData = await Promise.all(dirs.map(async (dir: string) => {
-                try {
-                    const subRes = await axios.post(`${openlistUrl}/api/fs/list`, { path: `${appConfig.basePath}/${dir}`, password: "", page: 1, per_page: 0 }, { headers: { Authorization: token } });
-                    return {
-                        name: dir,
-                        items: subRes.data?.data?.content || []
-                    };
-                } catch (e) {
-                    return { name: dir, items: [] };
-                }
-            }));
+            const catData: Array<{ name: string; items: any[]; failed?: boolean }> = [];
+            const BATCH_SIZE = 2;
+            for (let i = 0; i < dirs.length; i += BATCH_SIZE) {
+                const batch = dirs.slice(i, i + BATCH_SIZE);
+                const batchResults = await Promise.all(batch.map(async (dir: string) => {
+                    try {
+                        const items = await fetchOpenlistDirectoryAll(openlistUrl, `${appConfig.basePath}/${dir}`, token);
+                        return { name: dir, items };
+                    } catch (e: any) {
+                        console.warn(`[Library Index] Keeping cached items for "${dir}" after upstream failure: ${e?.message || e}`);
+                        return { name: dir, items: [], failed: true };
+                    }
+                }));
+                catData.push(...batchResults);
+            }
             
             let allItems: any[] = [];
             for (const c of catData) {
+                if (c.failed) {
+                    const prevCatItems = libraryIndex.filter((item: any) => item.category === c.name);
+                    allItems.push(...prevCatItems);
+                    continue;
+                }
                 for (const item of c.items) {
                     const { cleanName, year } = parseMediaName(item.name);
                     const openlistPath = item.path || `${appConfig.basePath}/${c.name}/${item.name}`;
@@ -769,10 +866,10 @@ async function getLibraryIndex(token: string, forceRefresh = false) {
                 libraryIndex = allItems;
                 libraryIndexLastUpdated = Date.now();
                 saveLibraryIndex();
-                syncAllActorsWithNewLibraryItems().catch(err => console.error('Error syncing actors on library update:', err));
+                syncAllActorsWithNewLibraryItems().catch(err => console.warn('Error syncing actors on library update:', err?.message || err));
             }
-       } catch(e) {
-           console.error("Failed to refresh library index", e);
+       } catch(e: any) {
+           console.warn(`[Library Index] Failed to refresh library index (${e?.message || 'unknown error'}); keeping ${libraryIndex.length} cached items.`);
        } finally {
            libraryFetchPromise = null;
        }
@@ -2977,11 +3074,18 @@ async function checkAndEnforceExpirations() {
     const adminToken = getOpenlistApiKey();
     if (!adminToken) return;
 
+    const now = Date.now();
+    const hasDueExpiration = Object.values(userExpirations || {}).some((expDateStr: any) => {
+      if (!expDateStr) return false;
+      const expTime = new Date(expDateStr).getTime();
+      return !isNaN(expTime) && expTime <= now;
+    });
+    if (!hasDueExpiration) return;
+
     const targetUrl = `${getOpenlistUrl().replace(/\/$/, '')}/api/admin/user/list`;
-    const listRes = await axios.get(targetUrl, { headers: { Authorization: adminToken } });
+    const listRes = await axios.get(targetUrl, { headers: { Authorization: adminToken }, timeout: 15000 });
     const users = listRes.data?.data?.content || [];
     
-    const now = Date.now();
     let updated = false;
 
     for (const user of users) {
@@ -2995,7 +3099,7 @@ async function checkAndEnforceExpirations() {
             await axios.post(updateUrl, {
               ...user,
               disabled: true
-            }, { headers: { Authorization: adminToken } });
+            }, { headers: { Authorization: adminToken }, timeout: 15000 });
             addLog('cron_disable', 'System/Cron', `User ${user.username} was disabled automatically (expired at ${expDateStr}).`);
           }
           delete userExpirations[user.id];
@@ -3008,7 +3112,12 @@ async function checkAndEnforceExpirations() {
       await writeSQLiteJSON('users_expirations', userExpirations);
     }
   } catch (e: any) {
-    console.error('[EXPIRATION CHECK ERROR]:', e.message);
+    const status = e?.response?.status;
+    if (status === 502 || status === 503 || status === 504 || String(e?.message || '').toLowerCase().includes('timeout')) {
+      console.warn(`[EXPIRATION CHECK] Skipped (${e?.message || status}); will retry on next interval.`);
+    } else {
+      console.error('[EXPIRATION CHECK ERROR]:', e.message);
+    }
   }
 }
 
@@ -3155,7 +3264,7 @@ setInterval(() => {
 }, 3 * 60 * 1000);
 
 let isSyncingLibrary = false;
-async function syncLibraryToDatabase() {
+async function syncLibraryToDatabase(forceRefresh = false) {
   if (isSyncingLibrary) return;
   const tmdbKey = process.env.TMDB_API_KEY;
   const openlistKey = getOpenlistApiKey();
@@ -3163,7 +3272,8 @@ async function syncLibraryToDatabase() {
   
   isSyncingLibrary = true;
   try {
-    const items = await getLibraryIndex(openlistKey, true);
+    const items = await getLibraryIndex(openlistKey, forceRefresh);
+    if (!items || items.length === 0) return;
     let newItemsAdded = false;
     
     for (const item of items) {
@@ -3197,8 +3307,8 @@ async function syncLibraryToDatabase() {
                  newItemsAdded = true;
              }
              await new Promise(r => setTimeout(r, 200));
-          } catch (e) {
-             console.error(`Error syncing ${item.cleanName} to DB`, e);
+          } catch (e: any) {
+             console.warn(`Error syncing ${item.cleanName} to DB:`, e?.message || e);
           }
       }
     }
@@ -3207,21 +3317,21 @@ async function syncLibraryToDatabase() {
       await saveDb();
       console.log('TMDB Database sync complete, new items added.');
     }
-  } catch (e) {
-    console.error('Error in library sync job', e);
+  } catch (e: any) {
+    console.warn('Error in library sync job:', e?.message || e);
   } finally {
     isSyncingLibrary = false;
   }
 }
 
-// Run initial sync after 30 seconds
+// Run initial sync after 30 seconds (uses cached index if already fresh)
 setTimeout(() => {
-  syncLibraryToDatabase().catch(console.error);
+  syncLibraryToDatabase(false).catch(err => console.warn('Initial library sync failed:', err?.message || err));
 }, 30 * 1000);
 
 // Run sync every 15 minutes
 setInterval(() => {
-  syncLibraryToDatabase().catch(console.error);
+  syncLibraryToDatabase(true).catch(err => console.warn('Scheduled library sync failed:', err?.message || err));
 }, 15 * 60 * 1000);
 
 // ------------------------
@@ -3787,6 +3897,10 @@ app.post('/api/details/preload', async (req, res) => {
 });
 
 // API: Openlist Proxy - FS List
+const fsListStaleCache = new Map<string, any>();
+const fsListLastBgRefresh = new Map<string, number>();
+const fsListBgInFlight = new Set<string>();
+
 app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
   try {
     let token = req.headers.authorization;
@@ -3807,7 +3921,7 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
     if (refresh) payload.refresh = true;
     
     const cacheKey = `fs_list_shared_${normalizedPath}`;
-    
+    const staleCacheKey = `fs_list_stale_${normalizedPath}`;
     const masterApiKey = getOpenlistApiKey();
 
     if (refresh) {
@@ -3818,13 +3932,24 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
             const content = cached.data?.content;
             if (content && Array.isArray(content) && content.length > 0) {
                 res.json(cached);
-                
-                // Background refresh (stale-while-revalidate) with Openlist refresh
-                axios.post(url, { ...payload, refresh: true }, { headers: { Authorization: masterApiKey || token || '' } }).then(response => {
-                    if (response.data?.code === 200 && response.data?.data) {
+
+                // Coalesced, throttled background refresh (at most once every 3 minutes per path)
+                const lastBgRefresh = fsListLastBgRefresh.get(normalizedPath) || 0;
+                if (!fsListBgInFlight.has(normalizedPath) && (Date.now() - lastBgRefresh >= 180000)) {
+                  fsListBgInFlight.add(normalizedPath);
+                  fsListLastBgRefresh.set(normalizedPath, Date.now());
+                  axios.post(url, { ...payload, refresh: true }, { headers: { Authorization: masterApiKey || token || '' }, timeout: 20000 })
+                    .then(response => {
+                      if (response.data?.code === 200 && response.data?.data) {
                         apiCache.set(cacheKey, response.data, 60);
-                    }
-                }).catch(() => {});
+                        fsListStaleCache.set(staleCacheKey, response.data);
+                      }
+                    })
+                    .catch(() => {})
+                    .finally(() => {
+                      fsListBgInFlight.delete(normalizedPath);
+                    });
+                }
                 return;
             }
         }
@@ -3838,19 +3963,22 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
 
     try {
       response = await axios.post(url, payload, {
-        headers: authHeader ? { Authorization: authHeader } : {}
+        headers: authHeader ? { Authorization: authHeader } : {},
+        timeout: 20000
       });
     } catch (openlistErr: any) {
       if (masterApiKey && authHeader !== masterApiKey) {
         try {
           authHeader = masterApiKey;
           response = await axios.post(url, payload, {
-            headers: { Authorization: masterApiKey }
+            headers: { Authorization: masterApiKey },
+            timeout: 20000
           });
         } catch (retryErr: any) {
           if (payload.refresh) {
             response = await axios.post(url, { ...payload, refresh: false }, {
-              headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {})
+              headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {}),
+              timeout: 20000
             });
           } else {
             throw retryErr;
@@ -3858,7 +3986,8 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
         }
       } else if (payload.refresh) {
         response = await axios.post(url, { ...payload, refresh: false }, {
-          headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {})
+          headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {}),
+          timeout: 20000
         });
       } else {
         throw openlistErr;
@@ -3870,7 +3999,8 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
       if (masterApiKey && authHeader !== masterApiKey) {
         try {
           const fallbackRes = await axios.post(url, payload, {
-            headers: { Authorization: masterApiKey }
+            headers: { Authorization: masterApiKey },
+            timeout: 20000
           });
           if (fallbackRes.data?.code === 200) {
             response = fallbackRes;
@@ -3880,7 +4010,8 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
       if (response.data?.code !== 200 && payload.refresh) {
         try {
           const fallbackNoRefresh = await axios.post(url, { ...payload, refresh: false }, {
-            headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {})
+            headers: token ? { Authorization: token } : (masterApiKey ? { Authorization: masterApiKey } : {}),
+            timeout: 20000
           });
           if (fallbackNoRefresh.data?.code === 200) {
             response = fallbackNoRefresh;
@@ -3891,10 +4022,18 @@ app.post('/api/fs/list', cacheMiddleware(30, true), async (req, res) => {
 
     if (response.data?.code === 200) {
         apiCache.set(cacheKey, response.data, 60); // 60 seconds short-lived memory cache
+        fsListStaleCache.set(staleCacheKey, response.data);
     }
 
     res.json(response.data);
   } catch (error: any) {
+    let reqPath = req.body?.reqPath || appConfig.basePath;
+    if (!reqPath.startsWith('/')) reqPath = '/' + reqPath;
+    const stale = fsListStaleCache.get(`fs_list_stale_${path.posix.normalize(reqPath)}`);
+    if (stale) {
+      res.locals.skipApiCache = true;
+      return res.json(stale);
+    }
     res.status(error.response?.status || 500).json(error.response?.data || { error: 'Failed to list files' });
   }
 });
@@ -4887,8 +5026,8 @@ async function attachFullDataToItem(item: any, searchType: string, tmdbKey: stri
 
    if (!isTv && !item.digital_release_date) {
        try {
-           const rRes = await axios.get(`https://api.themoviedb.org/3/movie/${item.id}/release_dates?api_key=${tmdbKey}`, { timeout: 3500 });
-           const usDates = rRes.data?.results?.find((r: any) => r.iso_3166_1 === 'US') || rRes.data?.results?.[0];
+           const { data: rData } = await fetchMovieReleaseDates(item.id, tmdbKey, 3500);
+           const usDates = rData?.results?.find((r: any) => r.iso_3166_1 === 'US') || rData?.results?.[0];
            if (usDates?.release_dates) {
                const type4 = usDates.release_dates
                    .filter((d: any) => d.type === 4 && d.release_date)
@@ -4918,14 +5057,45 @@ async function attachFullDataToItem(item: any, searchType: string, tmdbKey: stri
    return modified;
 }
 
+const tmdbReleaseDatesCache = new MemoryCache();
+async function fetchMovieReleaseDates(
+  movieId: string | number,
+  tmdbKey: string,
+  timeoutMs: number = 5000
+): Promise<{ data: any; fromCache: boolean; upstreamError: boolean }> {
+  const cacheKey = `rd_${movieId}`;
+  const cached = tmdbReleaseDatesCache.get(cacheKey);
+  if (cached) {
+    return { data: cached, fromCache: true, upstreamError: false };
+  }
+  try {
+    const rRes = await axios.get(
+      `https://api.themoviedb.org/3/movie/${movieId}/release_dates?api_key=${tmdbKey}`,
+      { timeout: timeoutMs, _quietRetry: true, _maxSocketRetries: 1 } as any
+    );
+    if (rRes.data) {
+      tmdbReleaseDatesCache.set(cacheKey, rRes.data, 43200);
+    }
+    return { data: rRes.data, fromCache: false, upstreamError: false };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    const isUpstreamFail = !status || status >= 500 || status === 429;
+    return { data: null, fromCache: false, upstreamError: isUpstreamFail };
+  }
+}
+
 app.get('/api/meta/release_dates', cacheMiddleware(86400, true), async (req, res) => {
   const id = req.query.id;
   const tmdbKey = process.env.TMDB_API_KEY;
   if (!id || !tmdbKey) return res.json({ digital_release_date: null });
 
   try {
-    const rRes = await axios.get(`https://api.themoviedb.org/3/movie/${id}/release_dates?api_key=${tmdbKey}`, { timeout: 3500 });
-    const usDates = rRes.data?.results?.find((r: any) => r.iso_3166_1 === 'US') || rRes.data?.results?.[0];
+    const { data: rData, upstreamError } = await fetchMovieReleaseDates(String(id), tmdbKey, 3500);
+    if (upstreamError) {
+      res.locals.skipApiCache = true;
+      return res.json({ digital_release_date: null });
+    }
+    const usDates = rData?.results?.find((r: any) => r.iso_3166_1 === 'US') || rData?.results?.[0];
     if (usDates?.release_dates) {
       const type4Dates = usDates.release_dates
         .filter((d: any) => d.type === 4 && d.release_date)
@@ -4940,6 +5110,7 @@ app.get('/api/meta/release_dates', cacheMiddleware(86400, true), async (req, res
     }
     res.json({ digital_release_date: null });
   } catch (e) {
+    res.locals.skipApiCache = true;
     res.json({ digital_release_date: null });
   }
 });
@@ -5844,14 +6015,15 @@ async function saveUserCollections(collections: any[]) {
 // User Custom Collections API Routes
 app.get('/api/user-collections', async (req, res) => {
   try {
-    const user = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const user = rawUser.trim().toLowerCase();
     const collections = await loadUserCollections();
     
     // Filter out private collections that don't belong to current user
     const filtered = collections.filter(col => {
       if (col.isPublic) return true;
       if (!user) return false;
-      return col.createdBy === user || user === 'admin';
+      return (col.createdBy || '').trim().toLowerCase() === user || user === 'admin';
     });
     
     res.json({ success: true, collections: filtered });
@@ -5862,7 +6034,8 @@ app.get('/api/user-collections', async (req, res) => {
 
 app.post('/api/user-collections', async (req, res) => {
   try {
-    const user = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || 'guest';
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || 'guest';
+    const user = rawUser.trim().toLowerCase() || 'guest';
     const { name, description, authorName, isPublic, categoryTag, items } = req.body;
     
     if (!name || typeof name !== 'string' || !name.trim()) {
@@ -5897,13 +6070,14 @@ app.post('/api/user-collections', async (req, res) => {
 
 app.get('/api/user-collections/:id', async (req, res) => {
   try {
-    const user = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const user = rawUser.trim().toLowerCase();
     const { id } = req.params;
     const collections = await loadUserCollections();
     const col = collections.find(c => c.id === id);
     
     if (!col) return res.status(404).json({ error: 'Collection not found' });
-    if (!col.isPublic && col.createdBy !== user && user !== 'admin') {
+    if (!col.isPublic && (col.createdBy || '').trim().toLowerCase() !== user && user !== 'admin') {
       return res.status(403).json({ error: 'Private collection' });
     }
 
@@ -5915,7 +6089,8 @@ app.get('/api/user-collections/:id', async (req, res) => {
 
 app.put('/api/user-collections/:id', async (req, res) => {
   try {
-    const user = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const user = rawUser.trim().toLowerCase();
     const { id } = req.params;
     const { name, description, authorName, isPublic, categoryTag, items } = req.body;
 
@@ -5924,7 +6099,7 @@ app.put('/api/user-collections/:id', async (req, res) => {
     if (index < 0) return res.status(404).json({ error: 'Collection not found' });
 
     const col = collections[index];
-    if (col.createdBy !== user && user !== 'admin') {
+    if ((col.createdBy || '').trim().toLowerCase() !== user && user !== 'admin') {
       return res.status(403).json({ error: 'Only author can modify this collection' });
     }
 
@@ -5946,14 +6121,15 @@ app.put('/api/user-collections/:id', async (req, res) => {
 
 app.delete('/api/user-collections/:id', async (req, res) => {
   try {
-    const user = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const user = rawUser.trim().toLowerCase();
     const { id } = req.params;
 
     let collections = await loadUserCollections();
     const col = collections.find(c => c.id === id);
     if (!col) return res.status(404).json({ error: 'Collection not found' });
     
-    if (col.createdBy !== user && user !== 'admin') {
+    if ((col.createdBy || '').trim().toLowerCase() !== user && user !== 'admin') {
       return res.status(403).json({ error: 'Only author can delete this collection' });
     }
 
@@ -6116,101 +6292,153 @@ app.get('/api/meta/genre/:genreId', async (req, res) => {
   }
 });
 
+const inFlightStrictReleases = new Map<string, Promise<{ results: any[]; abortedByUpstream: boolean }>>();
+const lastGoodStrictReleases = new Map<string, any[]>();
+
 app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async (req, res) => {
   const tmdbKey = process.env.TMDB_API_KEY;
   if (!tmdbKey) return res.json({ results: [] });
-  
+
+  const gte = String(req.query.gte || '');
+  const lte = String(req.query.lte || '');
+  if (!gte || !lte) return res.json({ results: [] });
+
+  const rangeKey = `${gte}_${lte}`;
+
   try {
-    const gte = String(req.query.gte || '');
-    const lte = String(req.query.lte || '');
-    if (!gte || !lte) return res.json({ results: [] });
+    let pending = inFlightStrictReleases.get(rangeKey);
+    if (!pending) {
+      pending = (async () => {
+        const rawResults: any[] = [];
+        for (let page = 1; page <= 3; page++) {
+          const params = new URLSearchParams({
+            api_key: tmdbKey,
+            with_release_type: '4',
+            region: 'US',
+            'release_date.gte': gte,
+            'release_date.lte': lte,
+            sort_by: 'popularity.desc',
+            include_adult: 'false',
+            without_genres: '10770',
+            page: page.toString()
+          });
 
-    let rawResults = [];
-    for (let page = 1; page <= 3; page++) {
-      const params = new URLSearchParams({
-        api_key: tmdbKey,
-        with_release_type: '4',
-        region: 'US',
-        'release_date.gte': gte,
-        'release_date.lte': lte,
-        sort_by: 'popularity.desc',
-        include_adult: 'false',
-        without_genres: '10770',
-        page: page.toString()
-      });
-      
-      const discoverRes = await axios.get(`https://api.themoviedb.org/3/discover/movie?${params.toString()}`);
-      rawResults.push(...(discoverRes.data?.results || []));
-      if (page >= (discoverRes.data?.total_pages || 1)) break;
-    }
-
-    const strictResults = [];
-    const chunkSize = 20;
-    
-    const gteTime = new Date(gte).getTime();
-    const lteTime = new Date(lte).getTime() + 86400000;
-
-    for (let i = 0; i < rawResults.length; i += chunkSize) {
-      const chunk = rawResults.slice(i, i + chunkSize);
-      const promises = chunk.map(async (movie) => {
-        try {
-          const rRes = await axios.get(`https://api.themoviedb.org/3/movie/${movie.id}/release_dates?api_key=${tmdbKey}`, { timeout: 4000 });
-          const usDates = rRes.data?.results?.find((r: any) => r.iso_3166_1 === 'US') || rRes.data?.results?.[0];
-          if (!usDates || !Array.isArray(usDates.release_dates)) return null;
-          
-          const type4Dates = usDates.release_dates
-            .filter((d: any) => d.type === 4 && d.release_date)
-            .map((d: any) => ({
-              rawDate: d.release_date.split('T')[0],
-              time: new Date(d.release_date).getTime()
-            }))
-            .sort((a: any, b: any) => a.time - b.time);
-            
-          if (type4Dates.length === 0) return null;
-          
-          const earliestType4 = type4Dates[0];
-          
-          // If the movie was already digitally released before this month, ignore it!
-          // (Prevents items from showing up again due to physical releases or secondary platform streams)
-          if (earliestType4.time < gteTime) {
-            return null;
-          }
-
-          // Check all worldwide countries to verify it did not have an earlier digital release elsewhere
-          let hasEarlierWorldwide = false;
-          for (const country of rRes.data?.results || []) {
-            for (const d of country.release_dates || []) {
-              if (d.type === 4 && d.release_date) {
-                const t = new Date(d.release_date).getTime();
-                if (t < gteTime - 86400000 * 2) {
-                  hasEarlierWorldwide = true;
-                  break;
-                }
-              }
-            }
-            if (hasEarlierWorldwide) break;
-          }
-          if (hasEarlierWorldwide) return null;
-          
-          if (earliestType4.time >= gteTime && earliestType4.time <= lteTime) {
-            return {
-              ...movie,
-              digital_release_date: earliestType4.rawDate
-            };
-          }
-          return null;
-        } catch (err) {
-          return null;
+          const discoverRes = await axios.get(
+            `https://api.themoviedb.org/3/discover/movie?${params.toString()}`,
+            { timeout: 8000, _quietRetry: true, _maxSocketRetries: 1 } as any
+          );
+          rawResults.push(...(discoverRes.data?.results || []));
+          if (page >= (discoverRes.data?.total_pages || 1)) break;
         }
+
+        const strictResults: any[] = [];
+        const chunkSize = 4;
+        const gteTime = new Date(gte).getTime();
+        const lteTime = new Date(lte).getTime() + 86400000;
+        let consecutiveFailedChunks = 0;
+        let abortedByUpstream = false;
+
+        for (let i = 0; i < rawResults.length; i += chunkSize) {
+          const chunk = rawResults.slice(i, i + chunkSize);
+          let uncachedAttempted = 0;
+          let uncachedFailed = 0;
+
+          const resolved = await Promise.all(chunk.map(async (movie) => {
+            try {
+              const { data: rData, fromCache, upstreamError } = await fetchMovieReleaseDates(movie.id, tmdbKey, 6000);
+              if (!fromCache) {
+                uncachedAttempted++;
+                if (upstreamError) uncachedFailed++;
+              }
+              if (!rData) return null;
+
+              const usDates = rData?.results?.find((r: any) => r.iso_3166_1 === 'US') || rData?.results?.[0];
+              if (!usDates || !Array.isArray(usDates.release_dates)) return null;
+
+              const type4Dates = usDates.release_dates
+                .filter((d: any) => d.type === 4 && d.release_date)
+                .map((d: any) => ({
+                  rawDate: d.release_date.split('T')[0],
+                  time: new Date(d.release_date).getTime()
+                }))
+                .sort((a: any, b: any) => a.time - b.time);
+
+              if (type4Dates.length === 0) return null;
+
+              const earliestType4 = type4Dates[0];
+              if (earliestType4.time < gteTime) return null;
+
+              let hasEarlierWorldwide = false;
+              for (const country of rData?.results || []) {
+                for (const d of country.release_dates || []) {
+                  if (d.type === 4 && d.release_date) {
+                    const t = new Date(d.release_date).getTime();
+                    if (t < gteTime - 86400000 * 2) {
+                      hasEarlierWorldwide = true;
+                      break;
+                    }
+                  }
+                }
+                if (hasEarlierWorldwide) break;
+              }
+              if (hasEarlierWorldwide) return null;
+
+              if (earliestType4.time >= gteTime && earliestType4.time <= lteTime) {
+                return {
+                  ...movie,
+                  digital_release_date: earliestType4.rawDate
+                };
+              }
+              return null;
+            } catch {
+              return null;
+            }
+          }));
+
+          strictResults.push(...resolved.filter(Boolean));
+
+          if (uncachedAttempted > 0 && uncachedFailed === uncachedAttempted) {
+            consecutiveFailedChunks++;
+            if (consecutiveFailedChunks >= 2) {
+              abortedByUpstream = true;
+              break;
+            }
+            await new Promise(r => setTimeout(r, 400));
+          } else {
+            if (uncachedAttempted > 0) consecutiveFailedChunks = 0;
+            if (uncachedAttempted > 0 && i + chunkSize < rawResults.length) {
+              await new Promise(r => setTimeout(r, 100));
+            }
+          }
+        }
+
+        if (strictResults.length > 0) {
+          lastGoodStrictReleases.set(rangeKey, strictResults);
+        }
+        return { results: strictResults, abortedByUpstream };
+      })().finally(() => {
+        inFlightStrictReleases.delete(rangeKey);
       });
-      
-      const resolved = await Promise.all(promises);
-      strictResults.push(...resolved.filter(Boolean));
+
+      inFlightStrictReleases.set(rangeKey, pending);
     }
 
-    res.json({ results: strictResults });
-  } catch (error) {
-    console.error('Digital Releases Strict Error', error.message);
+    const { results, abortedByUpstream } = await pending;
+    if (abortedByUpstream && results.length === 0) {
+      res.locals.skipApiCache = true;
+      const fallback = lastGoodStrictReleases.get(rangeKey);
+      if (fallback) {
+        return res.json({ results: fallback });
+      }
+    }
+    res.json({ results });
+  } catch (error: any) {
+    res.locals.skipApiCache = true;
+    const fallback = lastGoodStrictReleases.get(rangeKey);
+    if (fallback) {
+      return res.json({ results: fallback });
+    }
+    console.warn('Digital Releases Strict Error:', error?.message || error);
     res.json({ results: [] });
   }
 });
@@ -6774,6 +7002,7 @@ app.post('/api/meta/autofetch/stop', adminMiddleware, (req, res) => {
 // API: Gemini Chatbot
 
 // API: Jellyfin Recently Added
+let isPrefetchingRecentTmdb = false;
 app.get('/api/jellyfin/recently-added', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -6789,114 +7018,125 @@ app.get('/api/jellyfin/recently-added', async (req, res) => {
     
     // Proactively fetch TMDB metadata for all recent items so they are instantly ready and cached
     const tmdbKey = process.env.TMDB_API_KEY;
-    if (tmdbKey) {
+    if (tmdbKey && !isPrefetchingRecentTmdb) {
+        isPrefetchingRecentTmdb = true;
         (async () => {
             let modified = false;
-            for (const item of items) {
-                try {
-                    let searchName = item.name;
-                    if (/^(s\d+|season\s*\d+)$/i.test(item.name)) {
-                        const parentParts = item._parent.split('/').filter(Boolean);
-                        if (parentParts.length > 0) {
-                            searchName = parentParts[parentParts.length - 1];
-                        }
-                    }
-                    
-                    let cleanName = searchName.replace(/\.(mkv|mp4|avi|mov|wmv|flv|webm|ts|m2ts|iso)$/i, "");
-                    const yearRegex = /(?:^|[._\-\s\(])(19\d{2}|20\d{2})(?:[._\-\s\)]|$)/g;
-                    let match;
-                    let lastMatch = null;
-                    while ((match = yearRegex.exec(cleanName)) !== null) {
-                        lastMatch = match;
-                    }
-                    let year = '';
-                    if (lastMatch) {
-                        year = lastMatch[1];
-                        cleanName = cleanName.substring(0, lastMatch.index);
-                    }
-                    cleanName = cleanName.replace(/[\(\[].*?[\)\]]/g, " ");
-                    cleanName = cleanName.replace(/\b(720p|1080p|1080i|2160p|4k|8k|webdl|web-dl|webrip|hdrip|bluray|x264|x265|hevc|aac|dts|hdtv|remux)\b/gi, " ");
-                    cleanName = cleanName.replace(/[._\-\s]+/g, " ").trim();
-                    
-                    const searchYear = item._jf?.year || year;
-                    const type = item._cat || '';
-                    
-                    const itemPath = item.path || (item._parent ? `${item._parent}/${item.name}` : item.name);
-                    const normPath = itemPath ? normalizeItemPath(itemPath) : null;
-                    const pathCacheKey = normPath ? `path-${normPath}` : null;
-                    const cleanItemPath = itemPath ? itemPath.replace(/^\/+/, '') : null;
-                    
-                    const baseQuery = cleanName.toLowerCase().trim();
-                    const baseKey = `${type}-${baseQuery}`;
-                    const cacheKey = `${type}-${baseQuery}${searchYear ? `-${searchYear}` : ''}`;
-                    
-                    const overriddenKey = findOverriddenKeyInCache(tmdbCache, type, baseQuery, searchYear, itemPath);
-                    if (overriddenKey || (pathCacheKey && tmdbCache[pathCacheKey] !== undefined) || tmdbCache[cacheKey] !== undefined) {
-                        continue; // Already cached or overridden
-                    }
-                    
-                    // Fetch from TMDB
-                    const typeStr = type.toUpperCase();
-                    const searchType = ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME'].includes(typeStr) ? 'tv' : 'movie';
-                    
-                    let url = '';
-                    if (item._jf?.tmdbId) {
-                        url = `https://api.themoviedb.org/3/${searchType}/${item._jf.tmdbId}?api_key=${tmdbKey}`;
-                    } else {
-                        url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${tmdbKey}&query=${encodeURIComponent(cleanName)}`;
-                        if (searchYear) {
-                            url += searchType === 'movie' ? `&primary_release_year=${searchYear}` : `&first_air_date_year=${searchYear}`;
-                        }
-                    }
+            try {
+              for (const item of items) {
+                  try {
+                      let searchName = item.name;
+                      if (/^(s\d+|season\s*\d+)$/i.test(item.name)) {
+                          const parentParts = item._parent.split('/').filter(Boolean);
+                          if (parentParts.length > 0) {
+                              searchName = parentParts[parentParts.length - 1];
+                          }
+                      }
+                      
+                      let cleanName = searchName.replace(/\.(mkv|mp4|avi|mov|wmv|flv|webm|ts|m2ts|iso)$/i, "");
+                      const yearRegex = /(?:^|[._\-\s\(])(19\d{2}|20\d{2})(?:[._\-\s\)]|$)/g;
+                      let match;
+                      let lastMatch = null;
+                      while ((match = yearRegex.exec(cleanName)) !== null) {
+                          lastMatch = match;
+                      }
+                      let year = '';
+                      if (lastMatch) {
+                          year = lastMatch[1];
+                          cleanName = cleanName.substring(0, lastMatch.index);
+                      }
+                      cleanName = cleanName.replace(/[\(\[].*?[\)\]]/g, " ");
+                      cleanName = cleanName.replace(/\b(720p|1080p|1080i|2160p|4k|8k|webdl|web-dl|webrip|hdrip|bluray|x264|x265|hevc|aac|dts|hdtv|remux)\b/gi, " ");
+                      cleanName = cleanName.replace(/[._\-\s]+/g, " ").trim();
+                      
+                      const searchYear = item._jf?.year || year;
+                      const type = item._cat || '';
+                      
+                      const itemPath = item.path || (item._parent ? `${item._parent}/${item.name}` : item.name);
+                      const normPath = itemPath ? normalizeItemPath(itemPath) : null;
+                      const pathCacheKey = normPath ? `path-${normPath}` : null;
+                      const cleanItemPath = itemPath ? itemPath.replace(/^\/+/, '') : null;
+                      
+                      const baseQuery = cleanName.toLowerCase().trim();
+                      const baseKey = `${type}-${baseQuery}`;
+                      const cacheKey = `${type}-${baseQuery}${searchYear ? `-${searchYear}` : ''}`;
+                      
+                      const overriddenKey = findOverriddenKeyInCache(tmdbCache, type, baseQuery, searchYear, itemPath);
+                      if (overriddenKey || (pathCacheKey && tmdbCache[pathCacheKey] !== undefined) || tmdbCache[cacheKey] !== undefined) {
+                          continue; // Already cached or overridden
+                      }
+                      
+                      // Fetch from TMDB
+                      const typeStr = type.toUpperCase();
+                      const searchType = ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME'].includes(typeStr) ? 'tv' : 'movie';
+                      
+                      let url = '';
+                      if (item._jf?.tmdbId) {
+                          url = `https://api.themoviedb.org/3/${searchType}/${item._jf.tmdbId}?api_key=${tmdbKey}`;
+                      } else {
+                          url = `https://api.themoviedb.org/3/search/${searchType}?api_key=${tmdbKey}&query=${encodeURIComponent(cleanName)}`;
+                          if (searchYear) {
+                              url += searchType === 'movie' ? `&primary_release_year=${searchYear}` : `&first_air_date_year=${searchYear}`;
+                          }
+                      }
 
-                    const setCacheKeys = async (dataObj: any) => {
-                        if (dataObj && typeof dataObj === 'object') {
-                            await attachFullDataToItem(dataObj, searchType, tmdbKey);
-                            tmdbCache[cacheKey] = dataObj;
-                            tmdbCache[baseKey] = dataObj;
-                            if (pathCacheKey) tmdbCache[pathCacheKey] = dataObj;
-                            if (cleanItemPath) {
-                                tmdbCache[`path-${cleanItemPath}`] = dataObj;
-                                tmdbCache[`path-/${cleanItemPath}`] = dataObj;
-                            }
-                        } else {
-                            tmdbCache[cacheKey] = dataObj;
-                            if (pathCacheKey) tmdbCache[pathCacheKey] = dataObj;
-                        }
-                        modified = true;
-                    };
+                      const setCacheKeys = async (dataObj: any) => {
+                          if (dataObj && typeof dataObj === 'object') {
+                              await attachFullDataToItem(dataObj, searchType, tmdbKey);
+                              tmdbCache[cacheKey] = dataObj;
+                              tmdbCache[baseKey] = dataObj;
+                              if (pathCacheKey) tmdbCache[pathCacheKey] = dataObj;
+                              if (cleanItemPath) {
+                                  tmdbCache[`path-${cleanItemPath}`] = dataObj;
+                                  tmdbCache[`path-/${cleanItemPath}`] = dataObj;
+                              }
+                          } else {
+                              tmdbCache[cacheKey] = dataObj;
+                              if (pathCacheKey) tmdbCache[pathCacheKey] = dataObj;
+                          }
+                          modified = true;
+                      };
 
-                    let response = await axios.get(url);
-                    if (item._jf?.tmdbId && response.data) {
-                        const targetData = response.data.results ? response.data.results[0] || response.data : response.data;
-                        await setCacheKeys(targetData);
-                    } else if (response.data?.results?.length > 0) {
-                        await setCacheKeys(response.data.results[0]);
-                    } else if (searchYear) {
-                        const noYearUrl = `https://api.themoviedb.org/3/search/${searchType}?api_key=${tmdbKey}&query=${encodeURIComponent(cleanName)}`;
-                        try {
-                            const noYearRes = await axios.get(noYearUrl);
-                            if (noYearRes.data?.results?.length > 0) {
-                                await setCacheKeys(noYearRes.data.results[0]);
-                            } else {
-                                await setCacheKeys(null);
-                            }
-                        } catch(e) {
-                            await setCacheKeys(null);
-                        }
-                    } else {
-                        await setCacheKeys(null);
-                    }
-                } catch(e) {}
+                      let response = await axios.get(url);
+                      if (item._jf?.tmdbId && response.data) {
+                          const targetData = response.data.results ? response.data.results[0] || response.data : response.data;
+                          await setCacheKeys(targetData);
+                      } else if (response.data?.results?.length > 0) {
+                          await setCacheKeys(response.data.results[0]);
+                      } else if (searchYear) {
+                          const noYearUrl = `https://api.themoviedb.org/3/search/${searchType}?api_key=${tmdbKey}&query=${encodeURIComponent(cleanName)}`;
+                          try {
+                              const noYearRes = await axios.get(noYearUrl);
+                              if (noYearRes.data?.results?.length > 0) {
+                                  await setCacheKeys(noYearRes.data.results[0]);
+                              } else {
+                                  await setCacheKeys(null);
+                              }
+                          } catch(e) {
+                              await setCacheKeys(null);
+                          }
+                      } else {
+                          await setCacheKeys(null);
+                      }
+                      await new Promise(r => setTimeout(r, 120));
+                  } catch(e) {}
+              }
+              if (modified) saveDb();
+            } finally {
+              isPrefetchingRecentTmdb = false;
             }
-            if (modified) saveDb();
         })();
     }
     
     res.json({ success: true, data: items });
   } catch (error: any) {
-    console.error('[Jellyfin API Error]', error.message);
-    res.status(500).json({ success: false, message: error.message });
+    const cached = getLocalItems();
+    if (Array.isArray(cached) && cached.length > 0) {
+      console.warn('[Jellyfin API Warning] Returning cached items after upstream error:', error?.message || error);
+      return res.json({ success: true, data: cached, stale: true });
+    }
+    console.warn('[Jellyfin API Warning]', error?.message || error);
+    res.status(500).json({ success: false, message: error?.message || 'Failed to fetch recently added items' });
   }
 });
 

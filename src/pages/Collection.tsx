@@ -1,4 +1,5 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, useRef } from 'react';
+import { createPortal } from 'react-dom';
 import { useParams, useNavigate, Link } from 'react-router';
 import { motion, AnimatePresence } from 'motion/react';
 import axios from 'axios';
@@ -52,7 +53,7 @@ const ALL_GENRES = [
   'Music', 'Mystery', 'Romance', 'Sci-Fi', 'Thriller', 'War', 'Western'
 ];
 
-const ProviderResultItem = ({ res, handleAddItemToCollection, isAdded }: any) => {
+const ProviderResultItem = ({ res, handleAddItemToCollection, handleRemoveItemFromCollection, isAdded }: any) => {
   const { cleanName, year: searchYear } = parseMediaName(res.name);
   
   const { data: tmdbData } = useQuery({
@@ -101,9 +102,19 @@ const ProviderResultItem = ({ res, handleAddItemToCollection, isAdded }: any) =>
         </div>
       </div>
 
-      <button
-        onClick={() => {
-          if (!isAdded) {
+      {isAdded ? (
+        <button
+          type="button"
+          onClick={() => handleRemoveItemFromCollection?.(res)}
+          className="px-3 py-1.5 rounded-lg bg-red-500/15 hover:bg-red-500 text-red-600 dark:text-red-400 hover:text-white border border-red-500/30 font-bold text-xs shadow-sm transition-all shrink-0 flex items-center gap-1 cursor-pointer"
+          title="Remove from collection"
+        >
+          <Trash2 size={14} /> Remove
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => {
             handleAddItemToCollection({
               ...res,
               title: title,
@@ -113,15 +124,12 @@ const ProviderResultItem = ({ res, handleAddItemToCollection, isAdded }: any) =>
               overview: displayTmdb.overview || res.overview,
               rating: displayTmdb.vote_average || res.rating,
             });
-          }
-        }}
-        disabled={isAdded}
-        className={`px-3 py-1.5 rounded-lg text-white font-bold text-xs shadow-sm transition-all shrink-0 flex items-center gap-1 ${
-          isAdded ? 'bg-black/20 dark:bg-white/20 text-gray-400 cursor-not-allowed' : 'bg-emerald-600 hover:bg-emerald-500'
-        }`}
-      >
-        {isAdded ? <><Check size={14} /> Added</> : <><Plus size={14} /> Add</>}
-      </button>
+          }}
+          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-sm transition-all shrink-0 flex items-center gap-1 cursor-pointer"
+        >
+          <Plus size={14} /> Add
+        </button>
+      )}
     </div>
   );
 };
@@ -207,9 +215,24 @@ export default function Collection() {
   const [editIsPublic, setEditIsPublic] = useState(true);
   const [updating, setUpdating] = useState(false);
 
-  // Confirmation Modals State
+  // Confirmation Modals & Toast State
   const [deleteCollectionConfirm, setDeleteCollectionConfirm] = useState(false);
-  const [removeItemConfirm, setRemoveItemConfirm] = useState<number | null>(null);
+  const [removeItemConfirm, setRemoveItemConfirm] = useState<{ item: CollectionItem; index: number } | null>(null);
+  const [removingItem, setRemovingItem] = useState(false);
+  const [toastMessage, setToastMessage] = useState<{ text: string; type: 'success' | 'error' } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = (text: string, type: 'success' | 'error' = 'success') => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setToastMessage({ text, type });
+    toastTimerRef.current = setTimeout(() => setToastMessage(null), 2800);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   // Sync edit modal fields when collection is loaded or updated
   useEffect(() => {
@@ -278,18 +301,18 @@ export default function Collection() {
         queryClient.setQueryData(['watchlist', user], res.data.watchlist);
       }
       queryClient.invalidateQueries({ queryKey: ['watchlist'] });
-      alert(`Added "${item.title || item.name}" to your Watchlist!`);
+      showToast(`Added "${item.title || item.name}" to your Watchlist!`);
     } catch (err) {
       console.error('Failed to update watchlist', err);
+      showToast('Failed to update watchlist', 'error');
     }
   };
 
   // Remove Item from Collection
-  const executeRemoveItem = async (itemIdx: number) => {
-    if (!collection) return;
-
-    const updatedItems = collection.items.filter((_, idx) => idx !== itemIdx);
+  const persistCollectionItems = async (updatedItems: CollectionItem[], successMsg?: string) => {
+    if (!collection) return false;
     try {
+      setRemovingItem(true);
       const res = await axios.put(`/api/user-collections/${collection.id}`, { items: updatedItems }, {
         headers: { Authorization: token, 'x-user': user }
       });
@@ -299,11 +322,55 @@ export default function Collection() {
         queryClient.setQueryData(['user-collections', user], (old: CustomCollection[] | undefined) =>
           old ? old.map(c => c.id === id ? updatedCol : c) : []
         );
-        setRemoveItemConfirm(null);
+        if (successMsg) showToast(successMsg);
+        return true;
       }
+      return false;
     } catch (err) {
       console.error('Failed to remove item', err);
+      showToast('Failed to remove item from collection', 'error');
+      return false;
+    } finally {
+      setRemovingItem(false);
     }
+  };
+
+  const executeRemoveItem = async (target: { item: CollectionItem; index: number }) => {
+    if (!collection) return;
+    const itemIdx = target.index >= 0 && collection.items[target.index] === target.item
+      ? target.index
+      : collection.items.findIndex(i =>
+          i === target.item ||
+          (i.id && target.item.id && i.id === target.item.id) ||
+          (i.name && target.item.name && i.name === target.item.name)
+        );
+    if (itemIdx < 0) {
+      setRemoveItemConfirm(null);
+      return;
+    }
+    const updatedItems = collection.items.filter((_, idx) => idx !== itemIdx);
+    const ok = await persistCollectionItems(
+      updatedItems,
+      `Removed "${target.item.title || target.item.name}" from collection`
+    );
+    if (ok) {
+      setRemoveItemConfirm(null);
+    }
+  };
+
+  const handleRemoveItemDirectly = async (targetItem: CollectionItem) => {
+    if (!collection) return;
+    const updatedItems = collection.items.filter(i =>
+      !(
+        (i.id && targetItem.id && i.id === targetItem.id) ||
+        (i.name && targetItem.name && i.name === targetItem.name) ||
+        (i.title && targetItem.title && i.title === targetItem.title)
+      )
+    );
+    await persistCollectionItems(
+      updatedItems,
+      `Removed "${targetItem.title || targetItem.name}" from collection`
+    );
   };
 
   // Provider Search Execution
@@ -354,7 +421,7 @@ export default function Collection() {
     if (!collection) return;
     const existing = collection.items.some(i => i.name === newItem.name || (i.title && i.title === newItem.title));
     if (existing) {
-      alert('This item is already in the collection!');
+      showToast('This item is already in the collection!', 'error');
       return;
     }
 
@@ -369,10 +436,11 @@ export default function Collection() {
         queryClient.setQueryData(['user-collections', user], (old: CustomCollection[] | undefined) =>
           old ? old.map(c => c.id === id ? updatedCol : c) : []
         );
-        alert(`Added "${newItem.title || newItem.name}" to collection!`);
+        showToast(`Added "${newItem.title || newItem.name}" to collection!`);
       }
     } catch (err) {
       console.error('Failed to add item', err);
+      showToast('Failed to add item to collection', 'error');
     }
   };
 
@@ -487,7 +555,11 @@ export default function Collection() {
     });
   };
 
-  const isAuthorOrAdmin = collection && (collection.createdBy === user || user === 'admin');
+  const normalizedUser = (user || '').trim().toLowerCase();
+  const normalizedCreator = (collection?.createdBy || '').trim().toLowerCase();
+  const isAuthorOrAdmin = Boolean(
+    collection && normalizedUser && (normalizedCreator === normalizedUser || normalizedUser === 'admin')
+  );
 
   if (loading) {
     return (
@@ -549,7 +621,7 @@ export default function Collection() {
     <motion.div 
       initial={{ opacity: 0 }}
       animate={{ opacity: 1 }}
-      className="-mt-16 min-h-screen bg-[#fffcf9] dark:bg-[#08080a] text-black dark:text-white pb-24 relative overflow-x-hidden max-w-full"
+      className="-mt-16 min-h-screen bg-[#fffcf9] dark:bg-[#08080a] text-black dark:text-white pb-24 relative overflow-x-clip max-w-full"
     >
       {/* Top Banner Header */}
       <div className="relative isolate border-b border-black/5 dark:border-white/5 pt-24 md:pt-28 pb-10 px-6 md:px-12 min-h-[45vh] flex flex-col justify-between overflow-hidden">
@@ -923,10 +995,11 @@ export default function Collection() {
             {filteredItems.map((item, index) => {
               const watched = isItemWatched(item);
               const shouldDim = dimWatched && watched;
+              const collectionIdx = collection.items.indexOf(item);
               
               return (
                 <div 
-                  key={item.id ? `${item.id}_${index}` : index} 
+                  key={item.id ? `${item.id}_${index}` : `${item.name}_${index}`} 
                   className={`relative group/col-item ${viewMode === 'list' ? 'w-full' : ''} ${shouldDim ? 'opacity-40 grayscale saturate-0' : ''} transition-all duration-300`}
                 >
                   <ItemCard
@@ -952,18 +1025,9 @@ export default function Collection() {
                       release_date: item.year ? `${item.year}-01-01` : undefined,
                       first_air_date: item.year ? `${item.year}-01-01` : undefined
                     } : undefined}
+                    onRemove={isAuthorOrAdmin ? () => setRemoveItemConfirm({ item, index: collectionIdx }) : undefined}
+                    removeTitle={`Remove ${item.title || item.name} from collection`}
                   />
-                  
-                  {/* Remove from collection (Author/Admin) */}
-                  {isAuthorOrAdmin && (
-                    <button
-                      onClick={(e) => { e.preventDefault(); e.stopPropagation(); setRemoveItemConfirm(index); }}
-                      className={`absolute z-30 p-1.5 rounded-full bg-red-500/80 text-white hover:bg-red-500 transition-all hover:scale-110 cursor-pointer opacity-0 group-hover/col-item:opacity-100 shadow-md ${viewMode === 'list' ? 'right-3 top-1/2 -translate-y-1/2' : 'top-2 right-2 sm:top-3 sm:right-3'}`}
-                      title="Remove from collection"
-                    >
-                      <Trash2 size={14} className="sm:w-4 sm:h-4" />
-                    </button>
-                  )}
                 </div>
               );
             })}
@@ -971,20 +1035,36 @@ export default function Collection() {
         )}
       </div>
 
-      {/* Floating Liquid Glass + Add Button */}
-      {isAuthorOrAdmin && (
+      {/* Floating Liquid Glass + Add Button (Portaled so parent transitions/overflow never disrupt fixed right-side positioning) */}
+      {isAuthorOrAdmin && typeof document !== 'undefined' && createPortal(
         <motion.button
           initial={{ scale: 0, opacity: 0 }}
           animate={{ scale: 1, opacity: 1 }}
           whileHover={{ scale: 1.06 }}
           whileTap={{ scale: 0.95 }}
           onClick={() => setShowProviderModal(true)}
-          className="liquid-glass fixed bottom-[88px] right-6 md:bottom-[112px] md:right-8 z-40 flex items-center gap-2 px-4 py-2.5 rounded-full bg-white/50 dark:bg-black/60 backdrop-blur-xl backdrop-saturate-[180%] border border-white/60 dark:border-white/20 shadow-[0_8px_32px_0_rgba(31,38,135,0.18),inset_0_1px_1px_0_rgba(255,255,255,0.7)] dark:shadow-[0_8px_32px_0_rgba(0,0,0,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.3)] text-gray-900 dark:text-white font-bold text-xs hover:border-purple-500/50 transition-all cursor-pointer"
+          className="fixed bottom-[88px] right-6 md:bottom-[112px] md:right-8 z-40 flex items-center gap-2 px-4 py-2.5 min-h-[44px] rounded-full bg-white/50 dark:bg-black/60 backdrop-blur-xl backdrop-saturate-[180%] border border-white/60 dark:border-white/20 shadow-[0_8px_32px_0_rgba(31,38,135,0.18),inset_0_1px_1px_0_rgba(255,255,255,0.7)] dark:shadow-[0_8px_32px_0_rgba(0,0,0,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.3)] text-gray-900 dark:text-white font-bold text-xs hover:border-purple-500/50 transition-all cursor-pointer whitespace-nowrap shrink-0"
           title="Add content to collection"
         >
-          <Plus size={18} className="text-purple-500 dark:text-purple-400" />
+          <Plus size={18} className="text-purple-500 dark:text-purple-400 shrink-0" />
           <span>Add</span>
-        </motion.button>
+        </motion.button>,
+        document.body
+      )}
+
+      {/* Non-blocking status toast */}
+      {toastMessage && typeof document !== 'undefined' && createPortal(
+        <div
+          className={`fixed top-20 left-1/2 -translate-x-1/2 z-[100] px-4 py-2.5 rounded-full text-xs font-bold shadow-xl backdrop-blur-xl border transition-all ${
+            toastMessage.type === 'error'
+              ? 'bg-red-600/90 text-white border-red-400/40'
+              : 'bg-black/85 dark:bg-white/90 text-white dark:text-black border-white/15 dark:border-black/15'
+          }`}
+          role="status"
+        >
+          {toastMessage.text}
+        </div>,
+        document.body
       )}
 
       {/* Provider Search Modal */}
@@ -1057,6 +1137,7 @@ export default function Collection() {
                         res={res}
                         isAdded={isAdded}
                         handleAddItemToCollection={handleAddItemToCollection}
+                        handleRemoveItemFromCollection={handleRemoveItemDirectly}
                       />
                     );
                   })
@@ -1228,7 +1309,7 @@ export default function Collection() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              onClick={() => setRemoveItemConfirm(null)}
+              onClick={() => !removingItem && setRemoveItemConfirm(null)}
               className="fixed inset-0 bg-black/40 backdrop-blur-md"
             />
             <motion.div
@@ -1237,25 +1318,29 @@ export default function Collection() {
               exit={{ opacity: 0, scale: 0.95 }}
               className="relative w-full max-w-sm bg-white/80 dark:bg-[#1a1a22]/80 backdrop-blur-2xl border border-black/10 dark:border-white/10 rounded-3xl p-6 shadow-2xl z-10 text-center space-y-4"
             >
-              <div className="w-12 h-12 rounded-full bg-amber-500/20 text-amber-500 flex items-center justify-center mx-auto mb-2">
-                <X size={24} />
+              <div className="w-12 h-12 rounded-full bg-red-500/20 text-red-500 flex items-center justify-center mx-auto mb-2">
+                <Trash2 size={22} />
               </div>
-              <h3 className="text-lg font-bold text-black dark:text-white">Remove Item?</h3>
+              <h3 className="text-lg font-bold text-black dark:text-white">Remove from Collection?</h3>
               <p className="text-xs text-gray-500 dark:text-gray-400">
-                Are you sure you want to remove this item from the collection?
+                Remove <strong className="text-black dark:text-white">{removeItemConfirm.item.title || removeItemConfirm.item.name}</strong> from this collection?
               </p>
               <div className="flex items-center gap-3 pt-2 mt-4">
                 <button
+                  type="button"
+                  disabled={removingItem}
                   onClick={() => setRemoveItemConfirm(null)}
-                  className="flex-1 px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-gray-700 dark:text-gray-300 font-bold text-xs hover:bg-black/10 dark:hover:bg-white/10 transition-colors"
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-black/5 dark:bg-white/5 text-gray-700 dark:text-gray-300 font-bold text-xs hover:bg-black/10 dark:hover:bg-white/10 transition-colors disabled:opacity-50"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
+                  disabled={removingItem}
                   onClick={() => executeRemoveItem(removeItemConfirm)}
-                  className="flex-1 px-4 py-2.5 rounded-xl bg-amber-500 text-white font-bold text-xs shadow-md hover:bg-amber-600 transition-colors"
+                  className="flex-1 px-4 py-2.5 rounded-xl bg-red-500 text-white font-bold text-xs shadow-md hover:bg-red-600 transition-colors disabled:opacity-50"
                 >
-                  Remove
+                  {removingItem ? 'Removing...' : 'Remove'}
                 </button>
               </div>
             </motion.div>
