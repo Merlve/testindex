@@ -22,6 +22,13 @@ interface CollectionItem {
   backdropPath?: string;
   backdrop_path?: string;
   parentPath?: string;
+  parent?: string;
+  _parent?: string;
+  openlist_path?: string;
+  path?: string;
+  detailsPath?: string;
+  fullPath?: string;
+  is_dir?: boolean;
   category?: string;
   mediaType?: 'movie' | 'tv';
   year?: string | number;
@@ -31,6 +38,46 @@ interface CollectionItem {
   overview?: string;
   contentRating?: string;
   genres?: string[];
+}
+
+function resolveCollectionItemRoute(item: CollectionItem) {
+  const rawFull = (item.openlist_path || item.path || item.detailsPath || item.fullPath || '').replace(/\\/g, '/').trim();
+  const rawParent = (item.parentPath || item.parent || item._parent || '').replace(/\\/g, '/').trim();
+
+  if (rawFull && /^\/?home\//i.test(rawFull)) {
+    const normalizedFull = '/' + rawFull.replace(/^\/+|\/+$/g, '');
+    const idx = normalizedFull.lastIndexOf('/');
+    const parent = idx > 0 ? normalizedFull.substring(0, idx) : '/home';
+    const routeName = idx >= 0 ? normalizedFull.substring(idx + 1) : item.name;
+    const parentSegments = parent.replace(/^\/+/, '').split('/').filter(Boolean);
+    const inferredCategory =
+      (parentSegments[0]?.toLowerCase() === 'home' ? parentSegments[1] : parentSegments[0]) ||
+      item.category ||
+      'MOVIES';
+    return {
+      parentPath: parent,
+      routeName: routeName || item.name,
+      fullPath: normalizedFull,
+      inferredCategory,
+    };
+  }
+
+  const normalizedParent = rawParent
+    ? '/' + rawParent.replace(/^\/+|\/+$/g, '')
+    : `/home/${item.category || 'MOVIES'}`;
+  const parentSegments = normalizedParent.replace(/^\/+/, '').split('/').filter(Boolean);
+  const inferredCategory =
+    (parentSegments[0]?.toLowerCase() === 'home' ? parentSegments[1] : parentSegments[0]) ||
+    item.category ||
+    'MOVIES';
+  const fullPath = item.name ? `${normalizedParent}/${item.name}`.replace(/\/+/g, '/') : normalizedParent;
+
+  return {
+    parentPath: normalizedParent,
+    routeName: item.name,
+    fullPath,
+    inferredCategory,
+  };
 }
 
 interface CustomCollection {
@@ -57,10 +104,10 @@ const ProviderResultItem = ({ res, handleAddItemToCollection, handleRemoveItemFr
   const { cleanName, year: searchYear } = parseMediaName(res.name);
   
   const { data: tmdbData } = useQuery({
-    queryKey: ['tmdb', res.name, res.category],
+    queryKey: ['tmdb', res.name, res.category, res.parentPath],
     queryFn: async () => {
       try {
-        const itemPath = res.parentPath ? `${res.parentPath}/${res.name}` : res.name;
+        const itemPath = res.openlist_path || (res.parentPath ? `${res.parentPath}/${res.name}` : res.name);
         let url = `/api/meta/search?query=${encodeURIComponent(cleanName)}&type=${res.category}${searchYear ? `&year=${searchYear}` : ''}&path=${encodeURIComponent(itemPath)}`;
         const resp = await axios.get(url);
         return resp.data;
@@ -123,6 +170,10 @@ const ProviderResultItem = ({ res, handleAddItemToCollection, handleRemoveItemFr
               year: year,
               overview: displayTmdb.overview || res.overview,
               rating: displayTmdb.vote_average || res.rating,
+              parentPath: res.parentPath,
+              openlist_path: res.openlist_path,
+              path: res.path,
+              is_dir: res.is_dir,
             });
           }}
           className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow-sm transition-all shrink-0 flex items-center gap-1 cursor-pointer"
@@ -271,8 +322,9 @@ export default function Collection() {
   // Toggle Item Watched Status
   const handleToggleWatched = async (item: CollectionItem) => {
     try {
-      const itemName = item.name || item.title || '';
-      const itemPath = item.parentPath || `/home/${item.category || 'Movies'}`;
+      const routing = resolveCollectionItemRoute(item);
+      const itemName = routing.routeName || item.name || item.title || '';
+      const itemPath = routing.parentPath;
       const res = await axios.post('/api/watched/toggle', { name: itemName, parentPath: itemPath }, {
         headers: { Authorization: token, 'x-user': user }
       });
@@ -288,10 +340,11 @@ export default function Collection() {
   // Add Item to Watchlist
   const handleAddToWatchlist = async (item: CollectionItem) => {
     try {
+      const routing = resolveCollectionItemRoute(item);
       const res = await axios.post('/api/watchlist/toggle', {
-        item: { name: item.name },
-        category: item.category || 'Movies',
-        parentPath: item.parentPath || `/home/${item.category || 'Movies'}`,
+        item: { name: routing.routeName || item.name, parent: routing.parentPath, path: routing.fullPath, is_dir: item.is_dir },
+        category: routing.inferredCategory || item.category || 'MOVIES',
+        parentPath: routing.parentPath,
         action: 'add',
         watchlisted: true
       }, {
@@ -379,7 +432,7 @@ export default function Collection() {
 
     try {
       setSearchingProvider(true);
-      const res = await axios.post('/api/fs/search', { keywords: providerQuery.trim(), parent: '/home' }, { headers: { Authorization: token } });
+      const res = await axios.post('/api/fs/search', { keywords: providerQuery.trim(), parent: '/home', includeNestedFiles: true }, { headers: { Authorization: token } });
       if (res.data?.code === 200) {
         const content = res.data.data.content || [];
         const formattedLocals = content.slice(0, 15).map((loc: any, idx: number) => {
@@ -390,11 +443,15 @@ export default function Collection() {
           const isTvCat =
             ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(topCategory.toUpperCase()) ||
             /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(loc.parent || '');
+          const openlistPath = loc.openlist_path || (loc.parent ? `${String(loc.parent).replace(/\/+$/, '')}/${loc.name}` : undefined);
           return {
             id: `loc_${loc.name}_${idx}`,
             name: loc.name,
-            title: loc.name.replace(/\.[^/.]+$/, ''),
+            title: loc.customTitle || loc.tmdbTitle || loc.name.replace(/\.[^/.]+$/, ''),
             parentPath: loc.parent,
+            openlist_path: openlistPath,
+            path: openlistPath,
+            is_dir: loc.is_dir,
             category: topCategory,
             mediaType: isTvCat ? 'tv' : 'movie',
             overview: 'Available on local library'
@@ -425,7 +482,12 @@ export default function Collection() {
   // Add Item to Collection from Provider Search
   const handleAddItemToCollection = async (newItem: CollectionItem) => {
     if (!collection) return;
-    const existing = collection.items.some(i => i.name === newItem.name || (i.title && i.title === newItem.title));
+    const newFullPath = resolveCollectionItemRoute(newItem).fullPath.toLowerCase();
+    const existing = collection.items.some(i => {
+      const iFullPath = resolveCollectionItemRoute(i).fullPath.toLowerCase();
+      if (newFullPath && iFullPath && newFullPath === iFullPath) return true;
+      return i.name === newItem.name || (i.title && newItem.title && i.title === newItem.title && String(i.year || '') === String(newItem.year || ''));
+    });
     if (existing) {
       showToast('This item is already in the collection!', 'error');
       return;
@@ -506,9 +568,13 @@ export default function Collection() {
     if (!collection || !collection.items) return [];
 
     return collection.items.filter(item => {
+      const routing = resolveCollectionItemRoute(item);
+      const isTvInferred =
+        item.mediaType === 'tv' ||
+        (!item.mediaType && /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(routing.inferredCategory));
       // Type filter
-      if (selectedType === 'Movie' && item.mediaType !== 'movie' && !item.name.toLowerCase().includes('.mkv')) return false;
-      if (selectedType === 'TV Show' && item.mediaType !== 'tv' && !item.name.toLowerCase().includes('s01')) return false;
+      if (selectedType === 'Movie' && item.mediaType !== 'movie' && isTvInferred && !item.name.toLowerCase().includes('.mkv')) return false;
+      if (selectedType === 'TV Show' && !isTvInferred && !item.name.toLowerCase().includes('s01')) return false;
 
       // Genre filter
       if (selectedGenre !== 'All') {
@@ -1003,41 +1069,44 @@ export default function Collection() {
               const shouldDim = dimWatched && watched;
               const collectionIdx = collection.items.indexOf(item);
               
-              const normalizedParent = item.parentPath || `/home/${item.category || 'MOVIES'}`;
-              const parentSegments = normalizedParent.replace(/^\/+/, '').split('/').filter(Boolean);
-              const inferredCategory =
-                (parentSegments[0]?.toLowerCase() === 'home' ? parentSegments[1] : parentSegments[0]) ||
-                item.category ||
-                'MOVIES';
+              const routing = resolveCollectionItemRoute(item);
+              const normalizedParent = routing.parentPath;
+              const inferredCategory = routing.inferredCategory;
               const catUpper = inferredCategory.toUpperCase();
               const isTvCat =
                 ['SERIES', 'KDRAMA', 'ADRAMA', 'ANIME', 'TV', 'SHOW', 'TV_SHOW', 'ANIMES', 'SHOWS', 'DRAMA', 'CARTOON', 'ANIMATION', 'ASIAN_DRAMA', 'KOREAN_DRAMA', 'DOCUSERIES'].includes(catUpper) ||
                 /(series|show|tv|kdrama|adrama|anime|drama|animation|cartoon|serial|docuseries)/i.test(catUpper);
               const isItemTv = item.mediaType ? item.mediaType === 'tv' : isTvCat;
               const numericTmdbId = /^\d+$/.test(String(item.id || '')) ? Number(item.id) : undefined;
+              const itemPosterPath = item.posterPath || item.poster_path;
+              const itemBackdropPath = item.backdropPath || item.backdrop_path;
 
               return (
                 <div 
-                  key={item.id ? `${item.id}_${index}` : `${item.name}_${index}`} 
+                  key={item.id ? `${item.id}_${index}` : `${routing.fullPath}_${index}`} 
                   className={`relative group/col-item ${viewMode === 'list' ? 'w-full' : ''} ${shouldDim ? 'opacity-40 grayscale saturate-0' : ''} transition-all duration-300`}
                 >
                   <ItemCard
                     item={{
-                      name: item.name,
+                      ...item,
+                      name: routing.routeName,
                       title: item.title,
-                      poster_path: item.posterPath,
-                      backdrop_path: item.backdropPath,
+                      poster_path: itemPosterPath,
+                      backdrop_path: itemBackdropPath,
                       year: item.year,
-                      parentPath: item.parentPath
+                      parentPath: normalizedParent,
+                      openlist_path: item.openlist_path || routing.fullPath,
+                      path: item.path || routing.fullPath,
+                      is_dir: item.is_dir,
                     }}
                     category={inferredCategory}
                     parentPath={normalizedParent}
                     className={viewMode === 'grid' ? "w-full" : ""}
                     viewMode={viewMode}
-                    tmdbData={item.posterPath ? {
+                    tmdbData={itemPosterPath ? {
                       ...(numericTmdbId ? { id: numericTmdbId } : {}),
-                      poster_path: item.posterPath,
-                      backdrop_path: item.backdropPath,
+                      poster_path: itemPosterPath,
+                      backdrop_path: itemBackdropPath,
                       ...(isItemTv
                         ? {
                             name: item.title || item.name,
@@ -1157,7 +1226,12 @@ export default function Collection() {
                   </div>
                 ) : (
                   providerResults.map((res, i) => {
-                    const isAdded = Array.isArray(collection?.items) && collection.items.some((item: any) => item.id === res.id || item.name === res.name);
+                    const resFullPath = res.openlist_path || (res.parentPath ? `${res.parentPath.replace(/\/+$/, '')}/${res.name}` : '');
+                    const isAdded = Array.isArray(collection?.items) && collection.items.some((item: any) => {
+                      const itemFull = resolveCollectionItemRoute(item).fullPath.toLowerCase();
+                      if (resFullPath && itemFull && resFullPath.toLowerCase() === itemFull) return true;
+                      return item.id === res.id || item.name === res.name;
+                    });
                     return (
                       <ProviderResultItem 
                         key={res.id || i}

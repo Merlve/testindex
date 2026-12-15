@@ -134,14 +134,24 @@ export async function fetchFolderFilesData({
 
   if (isVideoTarget && targetFilename) {
     const parentLower = folderPath.toLowerCase().replace(/^\/+/, '');
-    if (
-      parentLower === 'home/movies' ||
-      parentLower === 'home/shows' ||
-      parentLower === 'home/anime' ||
-      parentLower === 'home' ||
-      parentLower === ''
-    ) {
-      dirFiles = dirFiles.filter((f: any) => f.name === targetFilename);
+    const parentParts = parentLower.split('/').filter(Boolean);
+    const targetParsed = parseMediaName(targetFilename);
+    const targetClean = (targetParsed.cleanName || '').toLowerCase();
+    const hasDistinctMoviesInFolder = dirFiles.some((f: any) => {
+      const p = parseMediaName(f.name);
+      const c = (p.cleanName || '').toLowerCase();
+      return (c && targetClean && c !== targetClean) || (p.year && targetParsed.year && p.year !== targetParsed.year);
+    });
+
+    if (parentParts.length <= 2 || hasDistinctMoviesInFolder) {
+      dirFiles = dirFiles.filter((f: any) => {
+        if (f.name === targetFilename) return true;
+        if (parentParts.length > 2) {
+          const p = parseMediaName(f.name);
+          return (p.cleanName || '').toLowerCase() === targetClean && (!p.year || !targetParsed.year || p.year === targetParsed.year);
+        }
+        return false;
+      });
       dirFolders.length = 0;
     }
   }

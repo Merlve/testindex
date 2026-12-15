@@ -4206,7 +4206,7 @@ app.post('/api/fs/search', cacheMiddleware(120, true), async (req, res) => {
     let token = req.headers.authorization;
     const isGuest = isValidGuest(token || '');
     if (isGuest) token = getOpenlistApiKey();
-    const { keywords, parent } = req.body;
+    const { keywords, parent, includeNestedFiles } = req.body;
 
     const targetParent = parent || appConfig.basePath;
     const normalizedPath = path.posix.normalize(targetParent);
@@ -4606,20 +4606,44 @@ app.post('/api/fs/search', cacheMiddleware(120, true), async (req, res) => {
           ...rawItem,
           name: rawName,
           parent: canonicalParent,
+          openlist_path: `${canonicalParent}/${rawName}`,
           is_dir: Boolean(rawItem.is_dir)
         });
       } else {
         // relParts.length > 2: This is a subfolder (like /home/SERIES/Bosch.2015/SEASON 1)
         // or a nested file (like /home/SERIES/Bosch.2015/SEASON 1/ep01.mkv).
-        // Roll it up to the parent series/movie title!
         if (isSeasonOrSubfolderName(titleName)) continue;
 
-        canonicalContent.push({
-          name: titleName,
-          parent: canonicalParent,
-          is_dir: true,
-          ...(rawItem.isExact ? { isExact: true } : {})
-        });
+        const parentFolder = relParts[relParts.length - 2] || '';
+        const isMultiMovieSubfolder =
+          Boolean(includeNestedFiles) &&
+          !rawItem.is_dir &&
+          isVideo(rawName) &&
+          !isSeasonOrSubfolderName(parentFolder) &&
+          !/\b(?:s\d{1,2}e\d{1,3}|e\d{1,3}|ep\.?\s*\d{1,3})\b/i.test(rawName) &&
+          (
+            /\b(collection|trilogy|quadrilogy|duology|anthology|franchise|saga|complete|pack|box\s*set)\b/i.test(parentFolder) ||
+            parseMediaName(parentFolder).cleanName.toLowerCase() !== parseMediaName(rawName).cleanName.toLowerCase()
+          );
+
+        if (isMultiMovieSubfolder) {
+          canonicalContent.push({
+            ...rawItem,
+            name: rawName,
+            parent: normParent,
+            openlist_path: fullPath,
+            is_dir: false
+          });
+        } else {
+          // Roll it up to the parent series/movie title!
+          canonicalContent.push({
+            name: titleName,
+            parent: canonicalParent,
+            openlist_path: `${canonicalParent}/${titleName}`,
+            is_dir: true,
+            ...(rawItem.isExact ? { isExact: true } : {})
+          });
+        }
       }
     }
 
@@ -5888,10 +5912,716 @@ app.get('/api/meta/collections', cacheMiddleware(3600, true), (req, res) => {
   res.json({ success: true, collections: result });
 });
 
-// User Custom Collections Persistence
+// User Custom Collections Persistence & OpenList Path Reconciliation
+const COLLECTION_PATH_VERSION = 2;
+const collectionPathAttemptCooldown = new Map<string, number>();
+let collectionReconcileInFlight: Promise<boolean> | null = null;
+
+function isCollectionVideoFile(name: any): boolean {
+  return /\.(mkv|mp4|avi|mov|wmv|flv|webm|ts|m2ts|iso)$/i.test(String(name || ''));
+}
+
+function isCollectionExtraOrSample(name: any): boolean {
+  return /\b(sample|trailer|featurette|bonus|behind[\s._-]*the[\s._-]*scenes|deleted[\s._-]*scenes)\b/i.test(String(name || ''));
+}
+
+function isCollectionPackDirName(dirName: string): boolean {
+  return /\b(collection|trilogy|quadrilogy|duology|pentalogy|hexalogy|anthology|franchise|saga|complete|pack|box\s*set|series|movies|films|4k|uhd|1080p)\b/i.test(String(dirName || ''));
+}
+
+function normalizeCollectionSlashes(p: any): string {
+  if (!p || typeof p !== 'string') return '';
+  let clean = p.replace(/\\/g, '/').trim();
+  if (!clean) return '';
+  if (!clean.startsWith('/')) clean = '/' + clean;
+  return clean.replace(/\/+/g, '/').replace(/\/+$/, '') || '/';
+}
+
+function extractCategoryFromOpenlistPath(fullOrParentPath: string, fallback = 'MOVIES'): string {
+  const parts = String(fullOrParentPath || '').replace(/^\/+/, '').split('/').filter(Boolean);
+  if (parts.length === 0) return fallback;
+  if (parts[0].toLowerCase() === 'home') {
+    return parts[1] || fallback;
+  }
+  return parts[0] || fallback;
+}
+
+function normalizeMatchText(s: any): string {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/['’`]/g, '')
+    .replace(/&/g, ' and ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function stripMediaExtension(name: any): string {
+  return String(name || '').replace(/\.(mkv|mp4|avi|mov|wmv|flv|webm|ts|m2ts|iso)$/i, '').trim();
+}
+
+function extractStoredCollectionPathInfo(item: any): {
+  explicitFullPath: string | null;
+  explicitParent: string | null;
+  candidatePath: string | null;
+} {
+  const rawFull = [item?.openlist_path, item?.path, item?.detailsPath, item?.fullPath]
+    .find((v) => typeof v === 'string' && v.trim().length > 0);
+  const rawParent = [item?.parentPath, item?.parent, item?._parent]
+    .find((v) => typeof v === 'string' && v.trim().length > 0);
+
+  let explicitFullPath: string | null = null;
+  if (rawFull) {
+    const normFull = normalizeCollectionSlashes(rawFull);
+    if (/^\/home(?:\/|$)/i.test(normFull) || normFull.split('/').filter(Boolean).length >= 2) {
+      explicitFullPath = normFull;
+    }
+  }
+
+  let explicitParent: string | null = null;
+  if (rawParent) {
+    const normParent = normalizeCollectionSlashes(rawParent);
+    if (/^\/home(?:\/|$)/i.test(normParent) || normParent.split('/').filter(Boolean).length >= 1) {
+      explicitParent = normParent;
+    }
+  }
+
+  let candidatePath: string | null = null;
+  if (explicitFullPath) {
+    candidatePath = explicitFullPath;
+  } else if (explicitParent && item?.name) {
+    candidatePath = `${explicitParent}/${String(item.name).trim()}`.replace(/\/+/g, '/');
+  }
+
+  return { explicitFullPath, explicitParent, candidatePath };
+}
+
+function normalizeCollectionItemSync(item: any): { item: any; changed: boolean } {
+  if (!item || typeof item !== 'object') return { item, changed: false };
+  let changed = false;
+  const next = { ...item };
+
+  const { explicitFullPath, explicitParent } = extractStoredCollectionPathInfo(next);
+  if (explicitFullPath) {
+    const parts = explicitFullPath.split('/').filter(Boolean);
+    const leaf = parts[parts.length - 1] || next.name;
+    const parent = parts.length > 1 ? '/' + parts.slice(0, -1).join('/') : '/home';
+
+    if (!next.parentPath || next.parentPath !== parent) {
+      next.parentPath = parent;
+      changed = true;
+    }
+    if (next.openlist_path !== explicitFullPath) {
+      next.openlist_path = explicitFullPath;
+      changed = true;
+    }
+    if (next.path !== explicitFullPath) {
+      next.path = explicitFullPath;
+      changed = true;
+    }
+    if (leaf && !next.name) {
+      next.name = leaf;
+      changed = true;
+    }
+    const inferredCat = extractCategoryFromOpenlistPath(parent, next.category || 'MOVIES');
+    if (inferredCat && (!next.category || next.category.toLowerCase() === 'movies' && inferredCat !== next.category)) {
+      next.category = inferredCat;
+      changed = true;
+    }
+  } else if (explicitParent) {
+    if (next.parentPath !== explicitParent) {
+      next.parentPath = explicitParent;
+      changed = true;
+    }
+    if (next.name) {
+      const full = `${explicitParent}/${String(next.name).trim()}`.replace(/\/+/g, '/');
+      if (!next.openlist_path) {
+        next.openlist_path = full;
+        changed = true;
+      }
+      if (!next.path) {
+        next.path = full;
+        changed = true;
+      }
+    }
+    const inferredCat = extractCategoryFromOpenlistPath(explicitParent, next.category || 'MOVIES');
+    if (inferredCat && !next.category) {
+      next.category = inferredCat;
+      changed = true;
+    }
+  }
+
+  return { item: next, changed };
+}
+
+function needsOpenlistPathResolution(item: any): boolean {
+  if (!item || typeof item !== 'object' || (!item.name && !item.title)) return false;
+  if (Number(item._pathResolvedV2 || 0) >= COLLECTION_PATH_VERSION && item.parentPath && item.openlist_path) {
+    return false;
+  }
+  return true;
+}
+
+async function checkOpenlistObject(
+  openlistUrl: string,
+  targetPath: string,
+  token: string
+): Promise<{ status: 'found'; data: any } | { status: 'not_found' } | { status: 'auth_error' } | { status: 'transient_error' }> {
+  try {
+    const res = await axios.post(
+      `${openlistUrl}/api/fs/get`,
+      { path: targetPath, password: '' },
+      { headers: { Authorization: token }, timeout: 6000, _maxSocketRetries: 0 } as any
+    );
+    const code = res.data?.code;
+    if (code === 200 && res.data?.data?.name) {
+      return { status: 'found', data: res.data.data };
+    }
+    if (code === 401 || code === 403) {
+      return { status: 'auth_error' };
+    }
+    return { status: 'not_found' };
+  } catch (err: any) {
+    const status = err?.response?.status;
+    if (status === 401 || status === 403) return { status: 'auth_error' };
+    if (status === 404) return { status: 'not_found' };
+    return { status: 'transient_error' };
+  }
+}
+
+function scoreOpenlistMatch(
+  candName: string,
+  candParent: string,
+  candIsDir: boolean,
+  item: any
+): number {
+  if (!candName || isCollectionExtraOrSample(candName)) return -Infinity;
+  const isSeasonOnly = /^(s\d+|season\s*\d+|series\s*\d+|specials?|extras?|cd\d+|disc\d+)$/i.test(candName.trim());
+  if (candIsDir && isSeasonOnly) return -Infinity;
+  if (!candIsDir && !isCollectionVideoFile(candName)) return -Infinity;
+
+  const itemName = String(item.name || '').trim();
+  const itemTitle = String(item.title || '').trim();
+  const parsedItem = parseMediaName(itemName || itemTitle);
+  const parsedTitle = itemTitle ? parseMediaName(itemTitle) : null;
+
+  const targetYearStr = String(item.year || parsedItem.year || parsedTitle?.year || '').trim().substring(0, 4);
+  const targetYear = /^\d{4}$/.test(targetYearStr) ? Number(targetYearStr) : null;
+
+  const parsedCand = parseMediaName(candName);
+  const candYearStr = String(parsedCand.year || '').substring(0, 4);
+  const candYear = /^\d{4}$/.test(candYearStr) ? Number(candYearStr) : null;
+
+  if (targetYear && candYear && Math.abs(targetYear - candYear) > 1) {
+    return -Infinity;
+  }
+
+  let score = 0;
+  const candLower = candName.toLowerCase();
+  const itemLower = itemName.toLowerCase();
+
+  if (itemLower && candLower === itemLower) {
+    score += 1000;
+  } else if (itemLower && stripMediaExtension(candLower) === stripMediaExtension(itemLower)) {
+    score += 850;
+  }
+
+  const candCleanNorm = normalizeMatchText(parsedCand.cleanName || candName);
+  const targetNorms = Array.from(
+    new Set(
+      [
+        normalizeMatchText(parsedItem.cleanName),
+        normalizeMatchText(stripMediaExtension(itemName)),
+        normalizeMatchText(parsedTitle?.cleanName),
+        normalizeMatchText(itemTitle)
+      ].filter((t) => t.length >= 2)
+    )
+  );
+
+  let bestNameScore = 0;
+  for (const tNorm of targetNorms) {
+    if (candCleanNorm === tNorm) {
+      bestNameScore = Math.max(bestNameScore, 600);
+    } else {
+      const tWords = tNorm.split(' ').filter(Boolean);
+      const cWords = candCleanNorm.split(' ').filter(Boolean);
+      if (tWords.length >= 2 && tWords.every((w) => cWords.includes(w))) {
+        const extraPenalty = Math.max(0, cWords.length - tWords.length) * 35;
+        bestNameScore = Math.max(bestNameScore, Math.max(100, 420 - extraPenalty));
+      } else if (cWords.length >= 2 && cWords.every((w) => tWords.includes(w))) {
+        const missingPenalty = Math.max(0, tWords.length - cWords.length) * 40;
+        bestNameScore = Math.max(bestNameScore, Math.max(100, 380 - missingPenalty));
+      }
+    }
+  }
+
+  if (bestNameScore === 0 && score === 0) {
+    return -Infinity;
+  }
+  score += bestNameScore;
+
+  if (targetYear && candYear && targetYear === candYear) {
+    score += 250;
+  } else if (targetYear && !candYear && candName.includes(String(targetYear))) {
+    score += 180;
+  }
+
+  // Penalize generic collection folders if the item is a specific title/year unless score already strong
+  if (candIsDir && isCollectionPackDirName(candName) && bestNameScore < 550) {
+    score -= 300;
+  }
+
+  // Prefer matching media category when known
+  const cat = extractCategoryFromOpenlistPath(candParent, '').toUpperCase();
+  if (item.mediaType === 'tv' && ['SERIES', 'ANIME', 'KDRAMA', 'ADRAMA', 'TV', 'SHOWS'].includes(cat)) {
+    score += 30;
+  } else if (item.mediaType === 'movie' && ['MOVIES', 'MOVIE', '4K', 'UHD', 'COLLECTIONS'].includes(cat)) {
+    score += 25;
+  }
+
+  return score;
+}
+
+async function resolveDetailsTargetFromOpenlistHit(
+  openlistUrl: string,
+  hit: { name: string; parent: string; is_dir?: boolean },
+  token: string,
+  dirListCache: Map<string, any[]>
+): Promise<{
+  name: string;
+  parentPath: string;
+  openlist_path: string;
+  path: string;
+  is_dir: boolean;
+  category: string;
+} | null> {
+  const normParent = normalizeCollectionSlashes(hit.parent || appConfig.basePath || '/home');
+  const rawName = String(hit.name || '').trim();
+  if (!rawName) return null;
+
+  const fullPath = `${normParent}/${rawName}`.replace(/\/+/g, '/');
+  const baseNorm = normalizeCollectionSlashes(appConfig.basePath || '/home');
+  const baseParts = baseNorm.split('/').filter(Boolean);
+  const fullParts = fullPath.split('/').filter(Boolean);
+
+  let relParts: string[];
+  if (
+    baseParts.length > 0 &&
+    fullParts.length >= baseParts.length &&
+    baseParts.every((bp, idx) => bp.toLowerCase() === fullParts[idx].toLowerCase())
+  ) {
+    relParts = fullParts.slice(baseParts.length);
+  } else if (fullParts[0]?.toLowerCase() === 'home') {
+    relParts = fullParts.slice(1);
+  } else {
+    relParts = fullParts;
+  }
+
+  if (relParts.length < 2) return null;
+  const category = relParts[0];
+  const basePrefix = baseParts.length > 0 ? '/' + baseParts.join('/') : '/home';
+  const isSeasonOrSub = (n: string) =>
+    /^(s\d+|season\s*\d+|series\s*\d+|specials?|extras?|featurettes?|bonus|trailers?|sample|subs?|subtitles?|cd\d+|disc\d+)$/i.test(
+      String(n || '').trim()
+    );
+
+  if (hit.is_dir) {
+    if (relParts.length >= 3 && isSeasonOrSub(rawName)) {
+      const rolledParent = `${basePrefix}/${category}`;
+      const rolledName = relParts[1];
+      const rolledFull = `${rolledParent}/${rolledName}`;
+      return {
+        name: rolledName,
+        parentPath: rolledParent,
+        openlist_path: rolledFull,
+        path: rolledFull,
+        is_dir: true,
+        category
+      };
+    }
+    return {
+      name: rawName,
+      parentPath: normParent,
+      openlist_path: fullPath,
+      path: fullPath,
+      is_dir: true,
+      category
+    };
+  }
+
+  // Video file directly inside /home/<CATEGORY>/<file.mkv>
+  if (relParts.length === 2) {
+    return {
+      name: rawName,
+      parentPath: normParent,
+      openlist_path: fullPath,
+      path: fullPath,
+      is_dir: false,
+      category
+    };
+  }
+
+  // Nested video file inside /home/<CATEGORY>/<SubFolder>/.../<file.mkv>
+  const immediateParentName = relParts[relParts.length - 2] || '';
+  if (isSeasonOrSub(immediateParentName) && relParts.length >= 4) {
+    const showName = relParts[1];
+    const showParent = `${basePrefix}/${category}`;
+    const showFull = `${showParent}/${showName}`;
+    return {
+      name: showName,
+      parentPath: showParent,
+      openlist_path: showFull,
+      path: showFull,
+      is_dir: true,
+      category
+    };
+  }
+
+  // Inspect immediate parent folder to determine if it's a single-movie folder vs a multi-movie collection folder
+  if (relParts.length >= 3 && !isCollectionPackDirName(immediateParentName)) {
+    let dirContent = dirListCache.get(normParent);
+    if (!dirContent) {
+      try {
+        const listRes = await axios.post(
+          `${openlistUrl}/api/fs/list`,
+          { path: normParent, password: '', page: 1, per_page: 100 },
+          { headers: { Authorization: token }, timeout: 6000, _maxSocketRetries: 0 } as any
+        );
+        if (listRes.data?.code === 200 && Array.isArray(listRes.data?.data?.content)) {
+          dirContent = listRes.data.data.content;
+          dirListCache.set(normParent, dirContent);
+        }
+      } catch {}
+    }
+
+    const videosInParent = (dirContent || []).filter(
+      (f: any) => f && !f.is_dir && isCollectionVideoFile(f.name) && !isCollectionExtraOrSample(f.name)
+    );
+    const distinctMovieKeys = new Set(
+      videosInParent.map((f: any) => {
+        const p = parseMediaName(f.name);
+        return `${normalizeMatchText(p.cleanName)}|${p.year || ''}`;
+      })
+    );
+
+    const parentParsed = parseMediaName(immediateParentName);
+    const fileParsed = parseMediaName(rawName);
+    const parentNorm = normalizeMatchText(parentParsed.cleanName || immediateParentName);
+    const fileNorm = normalizeMatchText(fileParsed.cleanName || rawName);
+
+    if (
+      distinctMovieKeys.size <= 1 &&
+      (parentNorm === fileNorm ||
+        (parentNorm.length >= 3 && fileNorm.includes(parentNorm)) ||
+        (fileNorm.length >= 3 && parentNorm.includes(fileNorm)))
+    ) {
+      const parentParts = normParent.split('/').filter(Boolean);
+      const grandParent = parentParts.length > 1 ? '/' + parentParts.slice(0, -1).join('/') : `${basePrefix}/${category}`;
+      return {
+        name: immediateParentName,
+        parentPath: grandParent,
+        openlist_path: normParent,
+        path: normParent,
+        is_dir: true,
+        category
+      };
+    }
+  }
+
+  // Multi-movie collection folder or deep path: keep exact video file path as details page path
+  return {
+    name: rawName,
+    parentPath: normParent,
+    openlist_path: fullPath,
+    path: fullPath,
+    is_dir: false,
+    category
+  };
+}
+
+async function resolveCollectionItemWithOpenlist(
+  item: any,
+  openlistUrl: string,
+  token: string,
+  dirListCache: Map<string, any[]>
+): Promise<{ item: any; changed: boolean; resolved: boolean; transientError?: boolean }> {
+  const syncNorm = normalizeCollectionItemSync(item);
+  const current = syncNorm.item;
+  let changed = syncNorm.changed;
+
+  const { candidatePath } = extractStoredCollectionPathInfo(current);
+
+  // 1. If the item has an explicit stored path, verify it exists on OpenList first
+  if (candidatePath) {
+    const check = await checkOpenlistObject(openlistUrl, candidatePath, token);
+    if (check.status === 'auth_error' || check.status === 'transient_error') {
+      return { item: current, changed, resolved: false, transientError: true };
+    }
+    if (check.status === 'found') {
+      const verifiedName = String(check.data.name || current.name || '').trim();
+      const idx = candidatePath.lastIndexOf('/');
+      const verifiedParent = idx > 0 ? candidatePath.substring(0, idx) : '/home';
+      const verifiedFull = `${verifiedParent}/${verifiedName}`.replace(/\/+/g, '/');
+      const verifiedIsDir = Boolean(check.data.is_dir);
+      const verifiedCat = extractCategoryFromOpenlistPath(verifiedParent, current.category || 'MOVIES');
+
+      const updated = {
+        ...current,
+        name: verifiedName || current.name,
+        parentPath: verifiedParent,
+        openlist_path: verifiedFull,
+        path: verifiedFull,
+        is_dir: verifiedIsDir,
+        category: verifiedCat,
+        _pathResolvedV2: COLLECTION_PATH_VERSION
+      };
+      return { item: updated, changed: true, resolved: true };
+    }
+    // candidatePath returned not_found on OpenList -> fall through to search!
+  }
+
+  // 2. Check configured digitalReleasePaths by TMDB ID
+  const numericTmdbId = /^\d+$/.test(String(current.tmdbId || current.id || ''))
+    ? Number(current.tmdbId || current.id)
+    : null;
+  if (numericTmdbId && appConfig.digitalReleasePaths?.[numericTmdbId]) {
+    const manualPath = normalizeCollectionSlashes(appConfig.digitalReleasePaths[numericTmdbId]);
+    if (manualPath) {
+      const check = await checkOpenlistObject(openlistUrl, manualPath, token);
+      if (check.status === 'found') {
+        const idx = manualPath.lastIndexOf('/');
+        const parent = idx > 0 ? manualPath.substring(0, idx) : '/home';
+        const resolvedTarget = await resolveDetailsTargetFromOpenlistHit(
+          openlistUrl,
+          { name: check.data.name, parent, is_dir: check.data.is_dir },
+          token,
+          dirListCache
+        );
+        if (resolvedTarget) {
+          return {
+            item: {
+              ...current,
+              ...resolvedTarget,
+              _pathResolvedV2: COLLECTION_PATH_VERSION
+            },
+            changed: true,
+            resolved: true
+          };
+        }
+      }
+    }
+  }
+
+  // 3. Collect OpenList candidates from libraryIndex + raw OpenList /api/fs/search
+  const candidateMap = new Map<string, { name: string; parent: string; is_dir: boolean; score: number }>();
+  const addCandidate = (candName: string, candParent: string, candIsDir: boolean) => {
+    const normParent = normalizeCollectionSlashes(candParent);
+    if (!candName || !normParent) return;
+    const score = scoreOpenlistMatch(candName, normParent, candIsDir, current);
+    if (score < 350) return;
+    const uid = `${normParent}/${candName}`.toLowerCase();
+    const existing = candidateMap.get(uid);
+    if (!existing || score > existing.score) {
+      candidateMap.set(uid, { name: candName, parent: normParent, is_dir: candIsDir, score });
+    }
+  };
+
+  try {
+    const libIndex = await getLibraryIndex(token).catch(() => []);
+    for (const entry of libIndex) {
+      if (!entry?.name) continue;
+      const entryParent =
+        entry.parent ||
+        (entry.openlist_path
+          ? normalizeCollectionSlashes(entry.openlist_path).replace(/\/[^/]+$/, '')
+          : `${appConfig.basePath || '/home'}/${entry.category || 'MOVIES'}`);
+      addCandidate(entry.name, entryParent, Boolean(entry.is_dir));
+    }
+  } catch {}
+
+  const parsedItemName = parseMediaName(current.name || current.title || '');
+  const searchTerms = new Set<string>();
+  if (current.name) {
+    searchTerms.add(String(current.name).trim());
+    const stem = stripMediaExtension(current.name);
+    if (stem) {
+      searchTerms.add(stem);
+      if (stem.includes('.')) searchTerms.add(stem.replace(/\./g, ' ').trim());
+    }
+  }
+  if (parsedItemName.cleanName && parsedItemName.cleanName !== 'Unknown') {
+    searchTerms.add(parsedItemName.cleanName);
+    const noApos = parsedItemName.cleanName.replace(/['’`]/g, '');
+    if (noApos !== parsedItemName.cleanName) searchTerms.add(noApos);
+    searchTerms.add(noApos.replace(/\s+/g, '.'));
+  }
+  if (current.title) {
+    const t = String(current.title).trim();
+    searchTerms.add(t);
+    const tNoApos = t.replace(/['’`]/g, '');
+    if (tNoApos !== t) searchTerms.add(tNoApos);
+  }
+
+  let sawTransientError = false;
+  const searchUrl = `${openlistUrl}/api/fs/search`;
+  const searchRoot = normalizeCollectionSlashes(appConfig.basePath || '/home');
+
+  for (const kw of searchTerms) {
+    if (!kw || kw.length < 2) continue;
+    try {
+      const resp = await axios.post(
+        searchUrl,
+        { parent: searchRoot, scope: 0, page: 1, per_page: 200, password: '', keywords: kw },
+        { headers: { Authorization: token }, timeout: 6000, _maxSocketRetries: 0 } as any
+      );
+      if (resp.data?.code === 401 || resp.data?.code === 403) {
+        return { item: current, changed, resolved: false, transientError: true };
+      }
+      if (resp.data?.code === 200 && Array.isArray(resp.data?.data?.content)) {
+        for (const hit of resp.data.data.content) {
+          if (hit?.name && hit?.parent) {
+            addCandidate(hit.name, hit.parent, Boolean(hit.is_dir));
+          }
+        }
+        // Stop extra search queries if we already found an exact filename or high-confidence match
+        const bestSoFar = Array.from(candidateMap.values()).sort((a, b) => b.score - a.score)[0];
+        if (bestSoFar && bestSoFar.score >= 850) break;
+      }
+    } catch (err: any) {
+      const status = err?.response?.status;
+      if (status === 401 || status === 403 || !status || status >= 500) {
+        sawTransientError = true;
+      }
+    }
+  }
+
+  // 4. Fallback check tmdbCache path-* entries if OpenList search didn't find anything
+  if (candidateMap.size === 0) {
+    for (const [key, entry] of Object.entries<any>(tmdbCache)) {
+      if (!entry || !key.startsWith('path-')) continue;
+      const rawPath = normalizeCollectionSlashes(key.substring(5));
+      if (!rawPath || rawPath.split('/').filter(Boolean).length < 2) continue;
+      const idx = rawPath.lastIndexOf('/');
+      const cName = rawPath.substring(idx + 1);
+      const cParent = rawPath.substring(0, idx);
+      if (numericTmdbId && Number(entry.id) === numericTmdbId) {
+        candidateMap.set(rawPath.toLowerCase(), { name: cName, parent: cParent, is_dir: !isCollectionVideoFile(cName), score: 900 });
+      } else {
+        addCandidate(cName, cParent, !isCollectionVideoFile(cName));
+      }
+    }
+  }
+
+  const ranked = Array.from(candidateMap.values()).sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    // Slight preference for direct file match if equal score, else dir
+    return (b.is_dir ? 1 : 0) - (a.is_dir ? 1 : 0);
+  });
+
+  if (ranked.length > 0) {
+    const best = ranked[0];
+    const resolvedTarget = await resolveDetailsTargetFromOpenlistHit(openlistUrl, best, token, dirListCache);
+    if (resolvedTarget) {
+      return {
+        item: {
+          ...current,
+          ...resolvedTarget,
+          _pathResolvedV2: COLLECTION_PATH_VERSION
+        },
+        changed: true,
+        resolved: true
+      };
+    }
+  }
+
+  if (sawTransientError) {
+    return { item: current, changed, resolved: false, transientError: true };
+  }
+
+  // Not found on OpenList (maybe deleted or external); mark checked if it had a candidatePath, or leave retryable
+  return { item: current, changed, resolved: false };
+}
+
+async function reconcileUserCollectionsPaths(
+  collections: any[],
+  token?: string | null,
+  options?: { targetCollectionId?: string; timeoutBudgetMs?: number; force?: boolean }
+): Promise<{ collections: any[]; changed: boolean }> {
+  const effectiveToken =
+    token && !isValidGuest(token) && token !== 'null' && token !== 'undefined'
+      ? token
+      : getOpenlistApiKey();
+  const openlistUrl = getOpenlistUrl().replace(/\/$/, '');
+
+  if (!effectiveToken || !openlistUrl || !Array.isArray(collections) || collections.length === 0) {
+    return { collections, changed: false };
+  }
+
+  const now = Date.now();
+  const timeoutBudgetMs = options?.timeoutBudgetMs ?? 8000;
+  const startTime = Date.now();
+  const dirListCache = new Map<string, any[]>();
+  let anyChanged = false;
+
+  const targetCollections = options?.targetCollectionId
+    ? collections.filter((c) => c.id === options.targetCollectionId)
+    : collections;
+
+  for (const col of targetCollections) {
+    if (!col || !Array.isArray(col.items) || col.items.length === 0) continue;
+    for (let i = 0; i < col.items.length; i++) {
+      if (Date.now() - startTime > timeoutBudgetMs) {
+        break;
+      }
+      const item = col.items[i];
+      if (!options?.force && !needsOpenlistPathResolution(item)) continue;
+
+      const cooldownKey = `${col.id}:${item.id || item.name || i}`;
+      const lastAttempt = collectionPathAttemptCooldown.get(cooldownKey) || 0;
+      if (!options?.force && now - lastAttempt < 60 * 1000) continue;
+      collectionPathAttemptCooldown.set(cooldownKey, now);
+
+      const res = await resolveCollectionItemWithOpenlist(item, openlistUrl, effectiveToken, dirListCache);
+      if (res.changed) {
+        col.items[i] = res.item;
+        anyChanged = true;
+      }
+      if (res.transientError) {
+        // Back off briefly if OpenList returned transient gateway/auth error
+        break;
+      }
+    }
+    if (Date.now() - startTime > timeoutBudgetMs) {
+      break;
+    }
+  }
+
+  if (anyChanged) {
+    await saveUserCollections(collections);
+  }
+  return { collections, changed: anyChanged };
+}
+
 async function loadUserCollections() {
   const cols = await readSQLiteJSON('user_collections');
-  if (cols && Array.isArray(cols)) return cols;
+  if (cols && Array.isArray(cols)) {
+    let anyNormalized = false;
+    for (const col of cols) {
+      if (col && Array.isArray(col.items)) {
+        for (let i = 0; i < col.items.length; i++) {
+          const res = normalizeCollectionItemSync(col.items[i]);
+          if (res.changed) {
+            col.items[i] = res.item;
+            anyNormalized = true;
+          }
+        }
+      }
+    }
+    if (anyNormalized) {
+      await writeSQLiteJSON('user_collections', cols);
+    }
+    return cols;
+  }
 
   const initial = [
     {
@@ -6067,8 +6797,25 @@ app.get('/api/user-collections', async (req, res) => {
   try {
     const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
     const user = rawUser.trim().toLowerCase();
-    const collections = await loadUserCollections();
-    
+    let collections = await loadUserCollections();
+
+    const authToken = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
+    const hasPending = collections.some((col: any) => Array.isArray(col.items) && col.items.some(needsOpenlistPathResolution));
+    if (hasPending) {
+      if (!collectionReconcileInFlight) {
+        collectionReconcileInFlight = reconcileUserCollectionsPaths(collections, authToken, { timeoutBudgetMs: 5000 })
+          .then((r) => r.changed)
+          .catch(() => false)
+          .finally(() => {
+            collectionReconcileInFlight = null;
+          });
+      }
+      const didChange = await collectionReconcileInFlight;
+      if (didChange) {
+        collections = await loadUserCollections();
+      }
+    }
+
     // Filter out private collections that don't belong to current user
     const filtered = collections.filter(col => {
       if (col.isPublic) return true;
@@ -6095,6 +6842,10 @@ app.post('/api/user-collections', async (req, res) => {
       return res.status(400).json({ error: 'Author name is required' });
     }
 
+    const normalizedItems = Array.isArray(items)
+      ? items.map((it) => normalizeCollectionItemSync(it).item)
+      : [];
+
     const collections = await loadUserCollections();
     const newCol = {
       id: `col_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
@@ -6104,7 +6855,7 @@ app.post('/api/user-collections', async (req, res) => {
       createdBy: user,
       isPublic: isPublic !== false, // default true unless false
       categoryTag: categoryTag || 'Lists',
-      items: Array.isArray(items) ? items : [],
+      items: normalizedItems,
       upvotes: [user],
       createdAt: Date.now(),
       updatedAt: Date.now()
@@ -6123,15 +6874,67 @@ app.get('/api/user-collections/:id', async (req, res) => {
     const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
     const user = rawUser.trim().toLowerCase();
     const { id } = req.params;
-    const collections = await loadUserCollections();
-    const col = collections.find(c => c.id === id);
+    let collections = await loadUserCollections();
+    let col = collections.find(c => c.id === id);
     
     if (!col) return res.status(404).json({ error: 'Collection not found' });
     if (!col.isPublic && (col.createdBy || '').trim().toLowerCase() !== user && user !== 'admin') {
       return res.status(403).json({ error: 'Private collection' });
     }
 
+    const authToken = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
+    if (Array.isArray(col.items) && col.items.some(needsOpenlistPathResolution)) {
+      if (collectionReconcileInFlight) {
+        await collectionReconcileInFlight;
+        collections = await loadUserCollections();
+        col = collections.find(c => c.id === id) || col;
+      }
+      if (Array.isArray(col.items) && col.items.some(needsOpenlistPathResolution)) {
+        collectionReconcileInFlight = reconcileUserCollectionsPaths(collections, authToken, { targetCollectionId: id, timeoutBudgetMs: 7000 })
+          .then((r) => r.changed)
+          .catch(() => false)
+          .finally(() => {
+            collectionReconcileInFlight = null;
+          });
+        const didChange = await collectionReconcileInFlight;
+        if (didChange) {
+          collections = await loadUserCollections();
+          col = collections.find(c => c.id === id) || col;
+        }
+      }
+    }
+
     res.json({ success: true, collection: col });
+  } catch (err: any) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/api/user-collections/repair-paths', authenticatedMiddleware, async (req, res) => {
+  try {
+    const rawUser = Array.isArray(req.headers['x-user']) ? req.headers['x-user'][0] : req.headers['x-user'] || '';
+    const user = rawUser.trim().toLowerCase();
+    const { collectionId, force } = req.body || {};
+    const collections = await loadUserCollections();
+
+    if (collectionId) {
+      const target = collections.find((c) => c.id === collectionId);
+      if (!target) return res.status(404).json({ error: 'Collection not found' });
+      if ((target.createdBy || '').trim().toLowerCase() !== user && user !== 'admin') {
+        return res.status(403).json({ error: 'Only author or admin can repair this collection' });
+      }
+    } else if (user !== 'admin') {
+      return res.status(403).json({ error: 'Admin access required to repair all collections' });
+    }
+
+    const authToken = Array.isArray(req.headers.authorization) ? req.headers.authorization[0] : req.headers.authorization;
+    const result = await reconcileUserCollectionsPaths(collections, authToken, {
+      targetCollectionId: collectionId,
+      timeoutBudgetMs: 25000,
+      force: Boolean(force)
+    });
+
+    res.json({ success: true, changed: result.changed });
   } catch (err: any) {
     res.status(500).json({ error: err.message });
   }
@@ -6158,7 +6961,9 @@ app.put('/api/user-collections/:id', async (req, res) => {
     if (authorName !== undefined) col.authorName = authorName.trim();
     if (isPublic !== undefined) col.isPublic = !!isPublic;
     if (categoryTag !== undefined) col.categoryTag = categoryTag;
-    if (items !== undefined && Array.isArray(items)) col.items = items;
+    if (items !== undefined && Array.isArray(items)) {
+      col.items = items.map((it) => normalizeCollectionItemSync(it).item);
+    }
     col.updatedAt = Date.now();
 
     collections[index] = col;
@@ -7353,6 +8158,12 @@ async function startServer() {
     await initSQLiteState();
     const memPostDb = process.memoryUsage();
     console.log(`[Server Startup] Step 1/3 Complete. Heap Used: ${(memPostDb.heapUsed / 1024 / 1024).toFixed(2)} MB`);
+
+    if (getOpenlistApiKey()) {
+      loadUserCollections()
+        .then((cols) => reconcileUserCollectionsPaths(cols, getOpenlistApiKey(), { timeoutBudgetMs: 20000 }))
+        .catch(() => {});
+    }
 
     const isProd = process.env.NODE_ENV === "production" || _filename.endsWith('.cjs');
     if (!isProd) {
