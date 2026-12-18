@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { X, Search as SearchIcon, Loader2, Film, Clock, ChevronRight } from 'lucide-react';
+import { X, Search as SearchIcon, Loader2, Film, Clock, ChevronRight, MessageCircle } from 'lucide-react';
 import { useNavigate } from 'react-router';
 import axios from 'axios';
 import { useAuth } from '../context/AuthContext';
@@ -207,11 +207,11 @@ export default function SearchModal({ onClose }: { onClose: () => void }) {
 
   return (
     <div 
-      className="fixed inset-0 z-50 flex items-start justify-center pt-10 sm:pt-20 px-3 sm:px-4 bg-black/40 dark:bg-black/70 backdrop-blur-md animate-in fade-in duration-200"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-start pt-10 sm:pt-20 px-3 sm:px-4 bg-black/40 dark:bg-black/70 backdrop-blur-md animate-in fade-in duration-200"
       onClick={onClose}
     >
       <div 
-        className="w-full max-w-2xl bg-[#fffcf9]/90 dark:bg-[#0f111a]/85 text-gray-900 dark:text-white rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.15),inset_0_1px_1px_0_rgba(255,255,255,0.9)] dark:shadow-[0_25px_70px_rgba(0,0,0,0.85),inset_0_1px_1px_0_rgba(255,255,255,0.18)] border border-black/10 dark:border-white/20 overflow-hidden flex flex-col max-h-[85vh] sm:max-h-[80vh] backdrop-blur-2xl backdrop-saturate-[180%] transition-colors duration-200"
+        className="w-full max-w-2xl bg-[#fffcf9]/90 dark:bg-[#0f111a]/85 text-gray-900 dark:text-white rounded-3xl shadow-[0_20px_60px_rgba(0,0,0,0.15),inset_0_1px_1px_0_rgba(255,255,255,0.9)] dark:shadow-[0_25px_70px_rgba(0,0,0,0.85),inset_0_1px_1px_0_rgba(255,255,255,0.18)] border border-black/10 dark:border-white/20 overflow-hidden flex flex-col max-h-[46vh] sm:max-h-[50vh] backdrop-blur-2xl backdrop-saturate-[180%] transition-colors duration-200"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Search Input Bar */}
@@ -252,16 +252,16 @@ export default function SearchModal({ onClose }: { onClose: () => void }) {
         
         {/* Recent Searches View (Empty query) */}
         {!query.trim() && recentSearches.length > 0 && (
-          <div className="p-4 sm:p-6 overflow-y-auto flex-1">
-            <div className="flex items-center justify-between mb-3 text-xs font-bold tracking-wider text-purple-600 dark:text-purple-400 uppercase">
+          <div className="p-4 sm:p-6 overflow-y-auto flex-1 min-h-0">
+            <div className="flex items-center justify-between mb-3 text-xs font-medium tracking-wider text-gray-400 dark:text-gray-500 uppercase">
               <div className="flex items-center gap-2">
-                <Clock className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                <Clock className="w-3.5 h-3.5 text-gray-400 dark:text-gray-500" />
                 <span>Recent Searches</span>
               </div>
               <button
                 type="button"
                 onClick={() => setRecentSearches(clearRecentSearches())}
-                className="text-xs text-red-500 hover:text-red-600 dark:text-red-400 dark:hover:text-red-300 font-semibold transition cursor-pointer"
+                className="text-xs text-red-400/90 hover:text-red-500 dark:text-red-400/80 dark:hover:text-red-300 font-medium transition cursor-pointer"
               >
                 Clear All
               </button>
@@ -276,22 +276,22 @@ export default function SearchModal({ onClose }: { onClose: () => void }) {
                 return (
                   <div
                     key={term}
-                    className="group flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-black/[0.03] hover:bg-black/[0.06] dark:bg-white/[0.07] dark:hover:bg-white/[0.12] border border-black/[0.06] dark:border-white/10 hover:border-purple-600/30 dark:hover:border-purple-400/50 backdrop-blur-sm transition text-gray-900 dark:text-white"
+                    className="group flex items-center justify-between px-3.5 py-2.5 rounded-2xl bg-black/[0.025] hover:bg-black/[0.05] dark:bg-white/[0.05] dark:hover:bg-white/[0.10] border border-black/[0.05] dark:border-white/[0.08] hover:border-purple-600/25 dark:hover:border-purple-400/40 backdrop-blur-sm transition text-gray-500 dark:text-gray-400"
                   >
                     <button
                       type="button"
                       onClick={() => handleSelectRecent(term)}
                       className="flex-1 flex items-center text-left truncate mr-2 cursor-pointer gap-3 min-w-0"
                     >
-                      <div className="w-7 h-7 rounded-lg bg-purple-600/10 dark:bg-purple-500/20 flex items-center justify-center shrink-0 text-purple-600 dark:text-purple-300 group-hover:scale-110 transition-transform">
+                      <div className="w-7 h-7 rounded-lg bg-black/[0.04] dark:bg-white/[0.07] flex items-center justify-center shrink-0 text-gray-400 dark:text-gray-400 group-hover:text-purple-500 dark:group-hover:text-purple-300 group-hover:scale-110 transition-all">
                         <SearchIcon className="w-3.5 h-3.5" />
                       </div>
                       <div className="flex items-center gap-2 truncate">
-                        <span className="text-sm sm:text-base font-semibold text-gray-900 dark:text-white group-hover:text-purple-600 dark:group-hover:text-purple-300 transition-colors truncate">
+                        <span className="text-sm sm:text-base font-normal text-gray-500 dark:text-gray-400 group-hover:text-purple-600 dark:group-hover:text-purple-300 transition-colors truncate">
                           {displayName}
                         </span>
                         {displayYear && (
-                          <span className="text-[11px] font-semibold text-purple-700 dark:text-purple-200 bg-purple-100 dark:bg-purple-500/20 border border-purple-200 dark:border-purple-400/30 px-1.5 py-0.5 rounded shrink-0">
+                          <span className="text-[11px] font-normal text-gray-400 dark:text-gray-500 bg-black/[0.04] dark:bg-white/[0.06] border border-black/[0.06] dark:border-white/10 px-1.5 py-0.5 rounded shrink-0">
                             {displayYear}
                           </span>
                         )}
@@ -317,7 +317,7 @@ export default function SearchModal({ onClose }: { onClose: () => void }) {
 
         {/* Live Search Suggestions & Results View */}
         {query.trim() && (
-          <div className="overflow-y-auto flex-1">
+          <div className="overflow-y-auto flex-1 min-h-0">
             {loading ? (
               <div className="p-10 flex flex-col items-center justify-center text-gray-500 dark:text-gray-300">
                 <Loader2 className="w-8 h-8 animate-spin mb-3 text-purple-600 dark:text-purple-400" />
@@ -383,6 +383,19 @@ export default function SearchModal({ onClose }: { onClose: () => void }) {
           </div>
         )}
       </div>
+
+      {query.trim() && (
+        <a
+          href="https://chat.whatsapp.com/G0UFuAdX4U88KGPBGc0qzD?s=cl&p=a&iam=2"
+          target="_blank"
+          rel="noopener noreferrer"
+          onClick={(e) => e.stopPropagation()}
+          className="mt-3.5 inline-flex items-center gap-2 px-4 py-2 rounded-full text-xs sm:text-sm font-semibold bg-[#fffcf9]/90 hover:bg-white dark:bg-[#0f111a]/90 dark:hover:bg-[#161925] text-gray-800 dark:text-gray-100 border border-black/10 dark:border-white/20 shadow-[0_10px_30px_rgba(0,0,0,0.15)] dark:shadow-[0_10px_30px_rgba(0,0,0,0.6)] backdrop-blur-xl backdrop-saturate-[180%] hover:scale-[1.02] active:scale-95 transition-all cursor-pointer"
+        >
+          <MessageCircle className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+          <span>Not Found? Request it</span>
+        </a>
+      )}
     </div>
   );
 }
