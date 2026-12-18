@@ -7150,6 +7150,21 @@ app.get('/api/meta/genre/:genreId', async (req, res) => {
 const inFlightStrictReleases = new Map<string, Promise<{ results: any[]; abortedByUpstream: boolean }>>();
 const lastGoodStrictReleases = new Map<string, any[]>();
 
+async function getStrictReleaseFallback(rangeKey: string): Promise<any[] | null> {
+  const mem = lastGoodStrictReleases.get(rangeKey);
+  if (Array.isArray(mem) && mem.length > 0) return mem;
+  try {
+    const persisted = await readSQLiteJSON(`strict_releases_${rangeKey}`);
+    if (Array.isArray(persisted) && persisted.length > 0) {
+      lastGoodStrictReleases.set(rangeKey, persisted);
+      return persisted;
+    }
+  } catch {
+    // ignore sqlite read error
+  }
+  return null;
+}
+
 app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async (req, res) => {
   const tmdbKey = process.env.TMDB_API_KEY;
   if (!tmdbKey) return res.json({ results: [] });
@@ -7165,6 +7180,8 @@ app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async 
     if (!pending) {
       pending = (async () => {
         const rawResults: any[] = [];
+        let discoverFailed = false;
+
         for (let page = 1; page <= 3; page++) {
           const params = new URLSearchParams({
             api_key: tmdbKey,
@@ -7178,12 +7195,21 @@ app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async 
             page: page.toString()
           });
 
-          const discoverRes = await axios.get(
-            `https://api.themoviedb.org/3/discover/movie?${params.toString()}`,
-            { timeout: 8000, _quietRetry: true, _maxSocketRetries: 1 } as any
-          );
-          rawResults.push(...(discoverRes.data?.results || []));
-          if (page >= (discoverRes.data?.total_pages || 1)) break;
+          try {
+            const discoverRes = await axios.get(
+              `https://api.themoviedb.org/3/discover/movie?${params.toString()}`,
+              { timeout: 10000, _quietRetry: true, _maxSocketRetries: 3 } as any
+            );
+            rawResults.push(...(discoverRes.data?.results || []));
+            if (page >= (discoverRes.data?.total_pages || 1)) break;
+          } catch {
+            discoverFailed = true;
+            break;
+          }
+        }
+
+        if (rawResults.length === 0 && discoverFailed) {
+          return { results: [], abortedByUpstream: true };
         }
 
         const strictResults: any[] = [];
@@ -7191,7 +7217,7 @@ app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async 
         const gteTime = new Date(gte).getTime();
         const lteTime = new Date(lte).getTime() + 86400000;
         let consecutiveFailedChunks = 0;
-        let abortedByUpstream = false;
+        let abortedByUpstream = discoverFailed;
 
         for (let i = 0; i < rawResults.length; i += chunkSize) {
           const chunk = rawResults.slice(i, i + chunkSize);
@@ -7267,8 +7293,9 @@ app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async 
           }
         }
 
-        if (strictResults.length > 0) {
+        if (strictResults.length > 0 && !abortedByUpstream) {
           lastGoodStrictReleases.set(rangeKey, strictResults);
+          writeSQLiteJSON(`strict_releases_${rangeKey}`, strictResults).catch(() => {});
         }
         return { results: strictResults, abortedByUpstream };
       })().finally(() => {
@@ -7279,21 +7306,27 @@ app.get('/api/meta/digital-releases-strict', cacheMiddleware(3600, true), async 
     }
 
     const { results, abortedByUpstream } = await pending;
-    if (abortedByUpstream && results.length === 0) {
+    if (abortedByUpstream) {
       res.locals.skipApiCache = true;
-      const fallback = lastGoodStrictReleases.get(rangeKey);
-      if (fallback) {
-        return res.json({ results: fallback });
+      if (results.length === 0) {
+        const fallback = await getStrictReleaseFallback(rangeKey);
+        if (fallback) {
+          return res.json({ results: fallback });
+        }
       }
     }
     res.json({ results });
   } catch (error: any) {
     res.locals.skipApiCache = true;
-    const fallback = lastGoodStrictReleases.get(rangeKey);
+    const fallback = await getStrictReleaseFallback(rangeKey);
     if (fallback) {
       return res.json({ results: fallback });
     }
-    console.warn('Digital Releases Strict Error:', error?.message || error);
+    const status = error?.response?.status;
+    const isTransientUpstream = !error?.response || status === 429 || (typeof status === 'number' && status >= 500);
+    if (!isTransientUpstream) {
+      console.warn('Digital Releases Strict Error:', error?.message || error);
+    }
     res.json({ results: [] });
   }
 });
