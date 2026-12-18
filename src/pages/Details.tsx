@@ -3102,6 +3102,7 @@ export default function Details() {
         '--details-badge-border': activeBadgeBorder,
         '--details-glow': activeGlow,
         '--details-accent': activeAccent,
+        '--details-dominant-rgb': colorPalette ? colorPalette.rgb.join(', ') : '130, 80, 220',
         // Mode-specific tokens
         '--details-dark-bg': colorPalette ? colorPalette.darkBlendBg : '#0b0e14',
         '--details-light-bg': colorPalette ? colorPalette.rawBg : '#f8fafc',
@@ -3131,6 +3132,18 @@ export default function Details() {
           border-color: var(--details-accent);
           color: var(--details-accent);
           box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25), 0 0 20px var(--details-glow);
+        }
+        .details-logo-blur-mask {
+          -webkit-mask-image: radial-gradient(ellipse at center, black 28%, transparent 74%);
+          mask-image: radial-gradient(ellipse at center, black 28%, transparent 74%);
+        }
+        .details-logo-color-glow {
+          background: radial-gradient(
+            ellipse at center,
+            rgba(var(--details-dominant-rgb), 0.55) 0%,
+            var(--details-glow) 52%,
+            transparent 76%
+          );
         }
       `}</style>
 
@@ -3177,40 +3190,61 @@ export default function Details() {
         )}
       </AnimatePresence>
 
-      {/* Responsive variables for sticky parallax container */}
+      {/* Responsive variables for backdrop height on tablet/desktop */}
       <style>{`
-        .details-page-root { --backdrop-h: 50vh; }
-        @media (min-width: 640px) { .details-page-root { --backdrop-h: 60vh; } }
+        .details-page-root { --backdrop-h: 60vh; }
         @media (min-width: 768px) { .details-page-root { --backdrop-h: 70vh; } }
+        @media (max-width: 639px) {
+          .details-mobile-backdrop-img {
+            -webkit-mask-image: linear-gradient(to bottom, black 82%, transparent 100%);
+            mask-image: linear-gradient(to bottom, black 82%, transparent 100%);
+          }
+        }
       `}</style>
 
-      {/* Placeholder to push content down into normal flow */}
-      <div className="w-full h-[var(--backdrop-h)] pointer-events-none" />
+      {/* Placeholder to push content down into normal flow on tablet/desktop */}
+      <div className="hidden sm:block w-full h-[var(--backdrop-h)] pointer-events-none" />
 
       {/* Hero Backdrop Container */}
       <div 
-        className="absolute top-0 inset-x-0 h-[var(--backdrop-h)] overflow-hidden z-0 pointer-events-none"
+        className="relative w-full min-h-[67.5vw] sm:min-h-0 sm:absolute sm:top-0 sm:inset-x-0 sm:h-[var(--backdrop-h)] overflow-hidden z-0 pointer-events-none flex items-start justify-center sm:block"
         style={{ backgroundColor: 'var(--details-bg)' }}
       >
-        <div className="absolute inset-0 w-full h-full overflow-hidden">
+        <div className="relative w-full h-full min-h-[67.5vw] sm:min-h-0 sm:absolute sm:inset-0 flex items-start justify-center sm:block overflow-hidden">
           {(backdropUrl || posterUrl) && (
-            <img 
-              src={backdropUrl || posterUrl} 
-              alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || name} 
-              className="w-full h-full object-cover object-center sm:object-top opacity-85 scale-[1.01] pointer-events-none transition-opacity duration-700"
-              onError={(e) => {
-                const currentSrc = (e.currentTarget as HTMLImageElement).src;
-                const target = backdropUrl || posterUrl;
-                if (target && (target.startsWith('http://') || target.startsWith('https://')) && !currentSrc.includes('/api/image-proxy')) {
-                  (e.currentTarget as HTMLImageElement).src = `/api/image-proxy?url=${encodeURIComponent(target)}`;
-                }
-              }}
-            />
+            <>
+              {/* Mobile ambient fill so expanding the backdrop area by 20% blends seamlessly with zero cropping */}
+              <img 
+                src={backdropUrl || posterUrl} 
+                alt=""
+                aria-hidden="true"
+                className="sm:hidden absolute inset-0 w-full h-full object-cover object-center blur-xl opacity-55 scale-110 pointer-events-none"
+                onError={(e) => {
+                  const currentSrc = (e.currentTarget as HTMLImageElement).src;
+                  const target = backdropUrl || posterUrl;
+                  if (target && (target.startsWith('http://') || target.startsWith('https://')) && !currentSrc.includes('/api/image-proxy')) {
+                    (e.currentTarget as HTMLImageElement).src = `/api/image-proxy?url=${encodeURIComponent(target)}`;
+                  }
+                }}
+              />
+              <img 
+                src={backdropUrl || posterUrl} 
+                alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || name} 
+                className="details-mobile-backdrop-img relative z-[1] w-full h-auto block sm:static sm:z-auto sm:h-full sm:object-cover sm:object-top opacity-90 sm:opacity-85 sm:scale-[1.01] pointer-events-none transition-opacity duration-700"
+                onError={(e) => {
+                  const currentSrc = (e.currentTarget as HTMLImageElement).src;
+                  const target = backdropUrl || posterUrl;
+                  if (target && (target.startsWith('http://') || target.startsWith('https://')) && !currentSrc.includes('/api/image-proxy')) {
+                    (e.currentTarget as HTMLImageElement).src = `/api/image-proxy?url=${encodeURIComponent(target)}`;
+                  }
+                }}
+              />
+            </>
           )}
 
           {/* Seamless blend overlay into the solid adaptive background */}
           <div 
-            className="absolute inset-x-0 top-0 -bottom-px pointer-events-none transition-colors duration-700" 
+            className="absolute inset-x-0 top-0 -bottom-px z-[2] pointer-events-none transition-colors duration-700" 
             style={{
               background: isDarkMode
                 ? `linear-gradient(to bottom, transparent 35%, rgba(0,0,0,0.45) 70%, var(--details-bg) 100%)`
@@ -3221,7 +3255,7 @@ export default function Details() {
           {/* Dynamic hue tint layer to harmonize artwork into the solid tone */}
           {colorPalette && (
             <div 
-              className="absolute inset-0 pointer-events-none transition-opacity duration-700"
+              className="absolute inset-0 z-[2] pointer-events-none transition-opacity duration-700"
               style={{
                 opacity: isDarkMode ? 0.40 : 0.20,
                 background: `linear-gradient(to bottom, transparent 55%, var(--details-bg) 100%)`,
@@ -3231,7 +3265,7 @@ export default function Details() {
           
           {/* Top scrim for clear readability under top floating navigation pills */}
           <div 
-            className="absolute top-0 left-0 right-0 h-32 pointer-events-none z-10 transition-opacity duration-700"
+            className="absolute top-0 left-0 right-0 h-20 sm:h-32 pointer-events-none z-10 transition-opacity duration-700"
             style={{
               background: isDarkMode
                 ? 'linear-gradient(to bottom, rgba(0,0,0,0.6) 0%, transparent 100%)'
@@ -3242,16 +3276,37 @@ export default function Details() {
       </div>
 
       {/* Content Section positioned below the backdrop with slight overlap */}
-      <div className="relative z-20 flex flex-col items-center max-w-4xl mx-auto space-y-5 px-4 sm:px-8 -mt-24 sm:-mt-32 text-center">
+      <div className="relative z-20 flex flex-col items-center max-w-4xl mx-auto space-y-5 px-4 sm:px-8 -mt-[19vw] sm:-mt-32 text-center">
         {/* Title or Logo and Subtitle Year */}
         <div className="flex flex-col items-center">
           {logoUrl ? (
-            <img 
-              src={logoUrl} 
-              alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || parseMediaName(name).cleanName} 
-              className="h-20 sm:h-24 md:h-32 object-contain drop-shadow-md"
-              onError={() => setLogoUrl(null)}
-            />
+            <div className="relative inline-flex items-center justify-center px-6 py-2 sm:px-8 sm:py-3">
+              {(backdropUrl || posterUrl) && (
+                <img
+                  src={backdropUrl || posterUrl}
+                  alt=""
+                  aria-hidden="true"
+                  className="details-logo-blur-mask pointer-events-none absolute -inset-x-10 -inset-y-4 w-[calc(100%+5rem)] h-[calc(100%+2rem)] object-cover object-center blur-2xl scale-110 opacity-50 dark:opacity-60"
+                  onError={(e) => {
+                    const currentSrc = (e.currentTarget as HTMLImageElement).src;
+                    const target = backdropUrl || posterUrl;
+                    if (target && (target.startsWith('http://') || target.startsWith('https://')) && !currentSrc.includes('/api/image-proxy')) {
+                      (e.currentTarget as HTMLImageElement).src = `/api/image-proxy?url=${encodeURIComponent(target)}`;
+                    }
+                  }}
+                />
+              )}
+              <div
+                aria-hidden="true"
+                className="details-logo-color-glow details-logo-blur-mask pointer-events-none absolute -inset-x-10 -inset-y-4 blur-2xl transition-all duration-700"
+              />
+              <img 
+                src={logoUrl} 
+                alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || parseMediaName(name).cleanName} 
+                className="relative z-10 h-20 sm:h-24 md:h-32 object-contain drop-shadow-md"
+                onError={() => setLogoUrl(null)}
+              />
+            </div>
           ) : (
             <h1 
               className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-black tracking-tight leading-tight"

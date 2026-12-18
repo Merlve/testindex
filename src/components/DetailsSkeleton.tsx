@@ -3,12 +3,12 @@ export default function DetailsSkeleton(_props?: { onRefresh?: () => void; refre
     <div className="-mt-16 min-h-[100dvh] bg-[#fffcf9] dark:bg-[#08080a] pb-20 relative overflow-hidden">
       {/* Backdrop Image Skeleton */}
       <div 
-        className="absolute top-0 left-0 right-0 h-[52vh] sm:h-[60vh] md:h-[68vh] pointer-events-none z-0 animate-pulse bg-black/10 dark:bg-white/5" 
+        className="w-full min-h-[67.5vw] sm:min-h-0 sm:absolute sm:top-0 sm:left-0 sm:right-0 sm:h-[60vh] md:h-[68vh] pointer-events-none z-0 animate-pulse bg-black/10 dark:bg-white/5" 
         style={{ WebkitMaskImage: 'linear-gradient(to top, transparent 0%, black 80%)', maskImage: 'linear-gradient(to top, transparent 0%, black 80%)' }}
       ></div>
 
       {/* Main Details Section Skeleton */}
-      <div className="px-4 sm:px-8 md:px-12 pt-[32vh] sm:pt-[38vh] md:pt-[45vh] relative z-20 flex flex-col items-center text-center gap-6 mb-8 max-w-4xl mx-auto">
+      <div className="px-4 sm:px-8 md:px-12 -mt-[19vw] sm:mt-0 sm:pt-[38vh] md:pt-[45vh] relative z-20 flex flex-col items-center text-center gap-6 mb-8 max-w-4xl mx-auto">
         {/* Title/Logo Skeleton */}
         <div className="flex flex-col items-center gap-4 w-full">
            <div className="h-10 sm:h-12 w-3/4 max-w-md bg-black/10 dark:bg-white/10 rounded-xl animate-pulse" />
