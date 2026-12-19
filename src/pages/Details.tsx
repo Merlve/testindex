@@ -3102,7 +3102,6 @@ export default function Details() {
         '--details-badge-border': activeBadgeBorder,
         '--details-glow': activeGlow,
         '--details-accent': activeAccent,
-        '--details-dominant-rgb': colorPalette ? colorPalette.rgb.join(', ') : '130, 80, 220',
         // Mode-specific tokens
         '--details-dark-bg': colorPalette ? colorPalette.darkBlendBg : '#0b0e14',
         '--details-light-bg': colorPalette ? colorPalette.rawBg : '#f8fafc',
@@ -3132,18 +3131,6 @@ export default function Details() {
           border-color: var(--details-accent);
           color: var(--details-accent);
           box-shadow: 0 6px 24px rgba(0, 0, 0, 0.25), 0 0 20px var(--details-glow);
-        }
-        .details-logo-blur-mask {
-          -webkit-mask-image: radial-gradient(ellipse at center, black 28%, transparent 74%);
-          mask-image: radial-gradient(ellipse at center, black 28%, transparent 74%);
-        }
-        .details-logo-color-glow {
-          background: radial-gradient(
-            ellipse at center,
-            rgba(var(--details-dominant-rgb), 0.55) 0%,
-            var(--details-glow) 52%,
-            transparent 76%
-          );
         }
       `}</style>
 
@@ -3280,33 +3267,12 @@ export default function Details() {
         {/* Title or Logo and Subtitle Year */}
         <div className="flex flex-col items-center">
           {logoUrl ? (
-            <div className="relative inline-flex items-center justify-center px-6 py-2 sm:px-8 sm:py-3">
-              {(backdropUrl || posterUrl) && (
-                <img
-                  src={backdropUrl || posterUrl}
-                  alt=""
-                  aria-hidden="true"
-                  className="details-logo-blur-mask pointer-events-none absolute -inset-x-10 -inset-y-4 w-[calc(100%+5rem)] h-[calc(100%+2rem)] object-cover object-center blur-2xl scale-110 opacity-50 dark:opacity-60"
-                  onError={(e) => {
-                    const currentSrc = (e.currentTarget as HTMLImageElement).src;
-                    const target = backdropUrl || posterUrl;
-                    if (target && (target.startsWith('http://') || target.startsWith('https://')) && !currentSrc.includes('/api/image-proxy')) {
-                      (e.currentTarget as HTMLImageElement).src = `/api/image-proxy?url=${encodeURIComponent(target)}`;
-                    }
-                  }}
-                />
-              )}
-              <div
-                aria-hidden="true"
-                className="details-logo-color-glow details-logo-blur-mask pointer-events-none absolute -inset-x-10 -inset-y-4 blur-2xl transition-all duration-700"
-              />
-              <img 
-                src={logoUrl} 
-                alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || parseMediaName(name).cleanName} 
-                className="relative z-10 h-20 sm:h-24 md:h-32 object-contain drop-shadow-md"
-                onError={() => setLogoUrl(null)}
-              />
-            </div>
+            <img 
+              src={logoUrl} 
+              alt={tmdb?.custom_title || tmdb?._customTitle || location.state?.item?.customTitle || location.state?.customTitle || tmdb?.title || tmdb?.name || parseMediaName(name).cleanName} 
+              className="h-20 sm:h-24 md:h-32 object-contain drop-shadow-md"
+              onError={() => setLogoUrl(null)}
+            />
           ) : (
             <h1 
               className="text-3xl sm:text-4xl md:text-5xl lg:text-6xl font-black tracking-tight leading-tight"
