@@ -7940,7 +7940,7 @@ app.get('/api/jellyfin/recently-added', async (req, res) => {
                       const searchYear = item._jf?.year || year;
                       const type = item._cat || '';
                       
-                      const itemPath = item.path || (item._parent ? `${item._parent}/${item.name}` : item.name);
+                      const itemPath = item.openlist_path || item.path || (item._parent ? `${item._parent}/${item.name}` : item.name);
                       const normPath = itemPath ? normalizeItemPath(itemPath) : null;
                       const pathCacheKey = normPath ? `path-${normPath}` : null;
                       const cleanItemPath = itemPath ? itemPath.replace(/^\/+/, '') : null;

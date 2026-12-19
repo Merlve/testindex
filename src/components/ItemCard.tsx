@@ -214,13 +214,19 @@ const ItemCard = function ItemCard({
   const existingTmdb = tmdbData || item.tmdbData || item.tmdb || tmdb;
   const hasValidTmdb = Boolean(existingTmdb && (existingTmdb.id || existingTmdb.poster_path || existingTmdb.title || existingTmdb.name));
 
+  const isSeasonSubfolder = /^(s\d+|season\s*\d+)$/i.test(item.name || '');
+
   const { data: fetchedTmdb } = useQuery({
     queryKey: ['tmdb', item.name, category, parentPath, item._jf?.tmdbId],
     queryFn: async () => {
       try {
-        const itemPath = item.path || (item._jf_name ? item._jf_name : parentPath ? `${parentPath}/${item.name}` : item.name);
-        let url = `/api/meta/search?query=${encodeURIComponent(cleanName)}&type=${category}${searchYear ? `&year=${searchYear}` : ''}&path=${encodeURIComponent(itemPath)}`;
-        if (item._jf && item._jf.tmdbId) url += `&tmdbId=${item._jf.tmdbId}`;
+        const effectiveParent = parentPath || item._parent || '';
+        const itemPath = isSeasonSubfolder && effectiveParent
+          ? effectiveParent
+          : (item.openlist_path || item.path || (effectiveParent ? `${effectiveParent}/${item.name}` : (item._jf_name || item.name)));
+        const ver = localStorage.getItem('meta_version') || '1';
+        let url = `/api/meta/search?query=${encodeURIComponent(cleanName)}&type=${encodeURIComponent(category || '')}${searchYear ? `&year=${encodeURIComponent(searchYear)}` : ''}&path=${encodeURIComponent(itemPath)}&v=${encodeURIComponent(ver)}`;
+        if (item._jf && item._jf.tmdbId) url += `&tmdbId=${encodeURIComponent(item._jf.tmdbId)}`;
         
         const res = await axios.get(url);
         if (res.data && (res.data.poster_path || res.data._overridden || res.data.title || res.data.name)) {

@@ -2394,6 +2394,17 @@ export default function Details() {
       queryClient.setQueryData(['tmdb', name, category, parentP, selected?.id], updatedData);
       queryClient.setQueryData(['tmdb', name, category, `/home/${category}`], updatedData);
       queryClient.setQueryData(['tmdb', name, category, `/home/${category}`, selected?.id], updatedData);
+      queryClient.setQueriesData(
+        {
+          queryKey: ['tmdb', name, category],
+          predicate: (q) => {
+            const qParent = String(q.queryKey[3] || '').replace(/\/+$/, '');
+            const normTarget = String(parentP || '').replace(/\/+$/, '');
+            return !qParent || qParent === normTarget || qParent === `/home/${category}`;
+          },
+        },
+        updatedData
+      );
 
       try {
         if (typeof window !== 'undefined' && window.history?.replaceState) {
@@ -2445,6 +2456,17 @@ export default function Details() {
       const parentP = location.state?.item?.parentPath || actualFolderOpenlistPath || `/home/${category}`;
       queryClient.setQueryData(['tmdb', name, category, parentP], updatedData);
       queryClient.setQueryData(['tmdb', name, category, `/home/${category}`], updatedData);
+      queryClient.setQueriesData(
+        {
+          queryKey: ['tmdb', name, category],
+          predicate: (q) => {
+            const qParent = String(q.queryKey[3] || '').replace(/\/+$/, '');
+            const normTarget = String(parentP || '').replace(/\/+$/, '');
+            return !qParent || qParent === normTarget || qParent === `/home/${category}`;
+          },
+        },
+        updatedData
+      );
 
       try {
         if (typeof window !== 'undefined' && window.history?.replaceState) {

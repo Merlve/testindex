@@ -97,8 +97,13 @@ const FeaturedSlideCard = memo(function FeaturedSlideCard({ item }: { item: any 
     queryFn: async () => {
       let searchName = item.name;
       const { cleanName, year } = parseMediaName(searchName);
-      const itemPath = item._jf_name ? item._jf_name : item.parentPath ? `${item.parentPath}/${item.name}` : item.name;
-      const res = await axios.get(`/api/meta/search?query=${encodeURIComponent(cleanName)}&type=${item.category}${year ? `&year=${year}` : ''}&path=${encodeURIComponent(itemPath)}`);
+      const isSeasonSubfolder = /^(s\d+|season\s*\d+)$/i.test(searchName || '');
+      const effectiveParent = item.parentPath || item._parent || '';
+      const itemPath = isSeasonSubfolder && effectiveParent
+        ? effectiveParent
+        : (item.openlist_path || item.path || (effectiveParent ? `${effectiveParent}/${item.name}` : (item._jf_name || item.name)));
+      const ver = localStorage.getItem('meta_version') || '1';
+      const res = await axios.get(`/api/meta/search?query=${encodeURIComponent(cleanName)}&type=${encodeURIComponent(item.category || '')}${year ? `&year=${encodeURIComponent(year)}` : ''}&path=${encodeURIComponent(itemPath)}&v=${encodeURIComponent(ver)}`);
       return res.data;
     },
     enabled: !!item,
