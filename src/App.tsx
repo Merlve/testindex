@@ -26,6 +26,8 @@ import Profile from './pages/Profile';
 import PersonDetails from './pages/PersonDetails';
 import Layout from './components/Layout';
 import AuthProvider, { useAuth } from './context/AuthContext';
+import { SnowfallProvider } from './context/SnowfallContext';
+import SnowfallOverlay from './components/SnowfallOverlay';
 import Bot from './components/Bot';
 import { useKeyboardNavigation } from './utils/keyboardNavigation';
 
@@ -98,32 +100,35 @@ export default function App() {
 
   return (
     <AuthProvider>
-      <Router>
-        <Routes>
-          <Route path="/login" element={<Login />} />
-          
-          <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
-            <Route index element={<Dashboard />} />
-            <Route path="category/:name" element={<Category />} />
-            <Route path="collection/:id" element={<Collection />} />
-            <Route path="genre/:id" element={<Genre />} />
-            <Route path="genres" element={<GenresList />} />
-            <Route path="collections" element={<CollectionsPage />} />
-            <Route path="recently-added" element={<RecentlyAddedPage />} />
-            <Route path="digital-releases" element={<DigitalReleasesPage />} />
-            <Route path="watchlist" element={<Watchlist />} />
-            <Route path="recommendations" element={<Recommendations />} />
-            <Route path="profile" element={<Profile />} />
-            <Route path="user-details" element={<Profile />} />
-            <Route path="person/:id" element={<PersonDetails />} />
-            <Route path="actor/:id" element={<PersonDetails />} />
-            <Route path="admin" element={<ProtectedRoute requireAdmin><Admin /></ProtectedRoute>} />
-            <Route path="users" element={<ProtectedRoute requireAdmin><Users /></ProtectedRoute>} />
-            <Route path="home/*" element={<Details />} />
-          </Route>
-        </Routes>
-        <Bot />
-      </Router>
+      <SnowfallProvider>
+        <Router>
+          <Routes>
+            <Route path="/login" element={<Login />} />
+            
+            <Route path="/" element={<ProtectedRoute><Layout /></ProtectedRoute>}>
+              <Route index element={<Dashboard />} />
+              <Route path="category/:name" element={<Category />} />
+              <Route path="collection/:id" element={<Collection />} />
+              <Route path="genre/:id" element={<Genre />} />
+              <Route path="genres" element={<GenresList />} />
+              <Route path="collections" element={<CollectionsPage />} />
+              <Route path="recently-added" element={<RecentlyAddedPage />} />
+              <Route path="digital-releases" element={<DigitalReleasesPage />} />
+              <Route path="watchlist" element={<Watchlist />} />
+              <Route path="recommendations" element={<Recommendations />} />
+              <Route path="profile" element={<Profile />} />
+              <Route path="user-details" element={<Profile />} />
+              <Route path="person/:id" element={<PersonDetails />} />
+              <Route path="actor/:id" element={<PersonDetails />} />
+              <Route path="admin" element={<ProtectedRoute requireAdmin><Admin /></ProtectedRoute>} />
+              <Route path="users" element={<ProtectedRoute requireAdmin><Users /></ProtectedRoute>} />
+              <Route path="home/*" element={<Details />} />
+            </Route>
+          </Routes>
+          <SnowfallOverlay />
+          <Bot />
+        </Router>
+      </SnowfallProvider>
     </AuthProvider>
   );
 }

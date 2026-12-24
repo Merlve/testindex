@@ -1,7 +1,8 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Outlet, NavLink, useNavigate, Link, useLocation, useNavigationType, useOutlet } from 'react-router';
 import { useAuth } from '../context/AuthContext';
-import { Film, Tv, Folder, Clapperboard, Home, Compass, Settings, LogOut, Sun, Moon, Search, Menu, ChevronLeft, ChevronRight, X, Bookmark, Users, WifiOff, Activity, Sparkles, User, Monitor, Library } from 'lucide-react';
+import { useSnowfall } from '../context/SnowfallContext';
+import { Film, Tv, Folder, Clapperboard, Home, Compass, Settings, LogOut, Sun, Moon, Search, Menu, ChevronLeft, ChevronRight, X, Bookmark, Users, WifiOff, Activity, Sparkles, User, Monitor, Library, Snowflake } from 'lucide-react';
 import { useState, useEffect, useRef, useLayoutEffect, useCallback } from "react";
 import SearchModal from './SearchModal';
 import NavbarSearch from './NavbarSearch';
@@ -158,7 +159,9 @@ export default function Layout() {
   const [isIdle, setIsIdle] = useState(false);
   const [isUnderlyingDark, setIsUnderlyingDark] = useState(false);
   const [isNavExpanded, setIsNavExpanded] = useState(true);
+  const { enabled: snowfallEnabled, toggleSnowfall } = useSnowfall();
 
+  const isDashboard = location.pathname === '/';
   const isImmersiveDetails = location.pathname.startsWith('/home') || 
                              location.pathname.startsWith('/person') || 
                              location.pathname.startsWith('/actor');
@@ -322,19 +325,48 @@ export default function Layout() {
       {/* Floating Top Nav (Hidden on details and person/actor pages in favor of dedicated immersive glass buttons) */}
       {!isImmersiveDetails && (
         <>
-          {/* Floating Top Left Brand Pill */}
-          <div 
-            id="floating-top-left-nav"
-            className={`fixed top-4 left-4 md:left-6 z-40 flex items-center gap-2.5 px-3.5 py-2 rounded-full border backdrop-blur-md transition-all duration-300 ease-in-out ${
-              isUnderlyingDark 
-                ? 'bg-neutral-900/60 border-white/25 text-white shadow-[0_8px_32px_0_rgba(0,0,0,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.3)] dark:bg-black/60 dark:border-white/20 dark:text-white' 
-                : 'bg-white/50 border-white/60 text-gray-900 shadow-[0_8px_32px_0_rgba(31,38,135,0.18),inset_0_1px_1px_0_rgba(255,255,255,0.7)] dark:bg-black/60 dark:border-white/20 dark:text-white'
-            } translate-y-0 opacity-100`}
-          >
-            <Link to="/" className="flex items-center gap-2.5">
-              <SiteLogo size="sm" />
-              <span className="font-bold tracking-tight text-sm">SHUTTER!</span>
-            </Link>
+          {/* Floating Top Left Brand Pill + Dashboard Snowflake Toggle */}
+          <div className="fixed top-4 left-4 md:left-6 z-40 flex items-center gap-2">
+            <div 
+              id="floating-top-left-nav"
+              className={`flex items-center gap-2.5 px-3.5 py-2 rounded-full border backdrop-blur-md transition-all duration-300 ease-in-out ${
+                isUnderlyingDark 
+                  ? 'bg-neutral-900/60 border-white/25 text-white shadow-[0_8px_32px_0_rgba(0,0,0,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.3)] dark:bg-black/60 dark:border-white/20 dark:text-white' 
+                  : 'bg-white/50 border-white/60 text-gray-900 shadow-[0_8px_32px_0_rgba(31,38,135,0.18),inset_0_1px_1px_0_rgba(255,255,255,0.7)] dark:bg-black/60 dark:border-white/20 dark:text-white'
+              } translate-y-0 opacity-100`}
+            >
+              <Link to="/" className="flex items-center gap-2.5">
+                <SiteLogo size="sm" />
+                <span className="font-bold tracking-tight text-sm">SHUTTER!</span>
+              </Link>
+            </div>
+
+            {isDashboard && (
+              <button
+                type="button"
+                id="floating-snowfall-toggle"
+                onClick={toggleSnowfall}
+                aria-label={snowfallEnabled ? 'Turn off snowfall' : 'Turn on snowfall'}
+                aria-pressed={snowfallEnabled}
+                title={snowfallEnabled ? 'Turn off snowfall' : 'Turn on snowfall'}
+                className={`group flex items-center justify-center w-9 h-9 rounded-full border backdrop-blur-md transition-all duration-300 ease-in-out cursor-pointer active:scale-95 ${
+                  snowfallEnabled
+                    ? isUnderlyingDark
+                      ? 'bg-sky-500/25 border-sky-300/60 text-sky-200 shadow-[0_0_18px_rgba(56,189,248,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.35)]'
+                      : 'bg-white/60 border-sky-400/60 text-sky-500 shadow-[0_8px_24px_rgba(56,189,248,0.28),inset_0_1px_1px_0_rgba(255,255,255,0.8)] dark:bg-sky-500/20 dark:border-sky-300/50 dark:text-sky-300'
+                    : isUnderlyingDark
+                      ? 'bg-neutral-900/60 border-white/25 text-white/55 hover:text-white shadow-[0_8px_32px_0_rgba(0,0,0,0.4),inset_0_1px_1px_0_rgba(255,255,255,0.2)]'
+                      : 'bg-white/50 border-white/60 text-gray-500 hover:text-gray-800 shadow-[0_8px_32px_0_rgba(31,38,135,0.18),inset_0_1px_1px_0_rgba(255,255,255,0.7)] dark:bg-black/60 dark:border-white/20 dark:text-white/50 dark:hover:text-white'
+                }`}
+              >
+                <Snowflake
+                  size={17}
+                  className={`transition-transform duration-300 ${
+                    snowfallEnabled ? 'motion-safe:animate-[spin_18s_linear_infinite]' : 'group-hover:rotate-45'
+                  }`}
+                />
+              </button>
+            )}
           </div>
 
           {/* Floating Top Right Action Pill (Hides on idle) */}

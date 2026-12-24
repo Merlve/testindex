@@ -189,7 +189,16 @@ axios.interceptors.response.use(
 );
 import crypto from 'crypto';
 import { createRequire } from 'module';
-import { readSQLiteJSON, writeSQLiteJSON, initSQLiteDB, getDB } from './sqlite_db';
+import {
+  readSQLiteJSON,
+  writeSQLiteJSON,
+  initSQLiteDB,
+  getDB,
+  upsertActorsForMedia,
+  getMediaByActor,
+  getActorsByMediaPath,
+  removeActorsForMediaPath
+} from './sqlite_db';
 
 const _filename = typeof __filename !== 'undefined' ? __filename : process.cwd();
 const _dirname = typeof __dirname !== 'undefined' ? __dirname : process.cwd();
@@ -5514,6 +5523,67 @@ app.get('/api/meta/person/:id', cacheMiddleware(86400, true), async (req, res) =
   }
 });
 
+// Sync actors shown on a movie/show Details page into the local SQLite `actors` table
+app.post('/api/actors/sync', authenticatedMiddleware, async (req, res) => {
+  try {
+    const { openlistPath, tmdbId, mediaType, title, posterPath, releaseYear, category, actors } = req.body || {};
+    if (typeof openlistPath !== 'string' || !openlistPath.trim() || isGenericCategoryRoot(openlistPath)) {
+      return res.status(400).json({ error: 'A valid OpenList media path is required' });
+    }
+    if (!Array.isArray(actors) || actors.length === 0) {
+      return res.json({ success: true, count: 0 });
+    }
+
+    const count = await upsertActorsForMedia(
+      {
+        openlistPath: openlistPath.trim(),
+        tmdbId: tmdbId !== undefined && tmdbId !== null ? Number(tmdbId) : null,
+        mediaType: typeof mediaType === 'string' ? mediaType : 'movie',
+        title: typeof title === 'string' ? title : null,
+        posterPath: typeof posterPath === 'string' ? posterPath : null,
+        releaseYear: typeof releaseYear === 'string' || typeof releaseYear === 'number' ? String(releaseYear) : null,
+        category: typeof category === 'string' ? category : null
+      },
+      actors
+    );
+
+    res.json({ success: true, count });
+  } catch (err: any) {
+    console.error('[Actors Sync Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to save actor links' });
+  }
+});
+
+// Read all local library movies/shows linked to an actor directly from SQLite (zero external API calls)
+app.get('/api/actors/:actorId/media', authenticatedMiddleware, async (req, res) => {
+  try {
+    const actorId = Number(req.params.actorId);
+    if (!Number.isInteger(actorId) || actorId <= 0) {
+      return res.status(400).json({ error: 'Invalid actor ID' });
+    }
+    const items = await getMediaByActor(actorId);
+    res.json({ success: true, actorId, items });
+  } catch (err: any) {
+    console.error('[Actors Lookup Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to fetch actor media' });
+  }
+});
+
+// Read actors linked to a specific OpenList movie/show path directly from SQLite
+app.get('/api/actors/by-path', authenticatedMiddleware, async (req, res) => {
+  try {
+    const rawPath = typeof req.query.path === 'string' ? req.query.path.trim() : '';
+    if (!rawPath || isGenericCategoryRoot(rawPath)) {
+      return res.status(400).json({ error: 'A valid OpenList path is required' });
+    }
+    const actors = await getActorsByMediaPath(rawPath);
+    res.json({ success: true, path: rawPath, actors });
+  } catch (err: any) {
+    console.error('[Actors Path Lookup Error]:', err?.message || err);
+    res.status(500).json({ error: 'Failed to fetch actors for path' });
+  }
+});
+
 app.get('/api/meta/images', cacheMiddleware(3600, true), async (req, res) => {
   const { id, type, lang } = req.query;
   if (!id || !type) return res.status(400).json({ error: 'id and type required' });
@@ -7607,6 +7677,14 @@ app.post('/api/meta/override', authenticatedMiddleware, async (req, res) => {
            setOverriddenDataInCache(data);
        } catch (err: any) {
            console.error("Error in setOverriddenDataInCache:", err.message);
+       }
+
+       if (cleanPath) {
+           try {
+               await removeActorsForMediaPath(cleanPath);
+           } catch (err: any) {
+               console.error("Error clearing stale actor links on override:", err.message);
+           }
        }
        
        try {

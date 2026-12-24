@@ -1808,6 +1808,77 @@ export default function Details() {
           if (isMounted && res.data) {
             setCredits(res.data);
           }
+          if (
+            res.data &&
+            token &&
+            user &&
+            user !== 'guest' &&
+            actualOpenlistPath &&
+            !location.state?.item?._rec
+          ) {
+            const castEntries = (Array.isArray(res.data.cast) ? res.data.cast : [])
+              .filter((a: any) => a && Number.isInteger(Number(a.id)) && Number(a.id) > 0 && a.name)
+              .slice(0, 30)
+              .map((a: any, idx: number) => ({
+                id: Number(a.id),
+                name: String(a.name),
+                profilePath: a.profile_path || null,
+                character: a.character || null,
+                department: 'Acting',
+                order: typeof a.order === 'number' ? a.order : idx,
+              }));
+
+            const directorEntry =
+              res.data.crew?.find(
+                (c: any) => c.job === 'Director' || c.department === 'Directing' || c.job === 'Series Director' || c.job === 'Creator'
+              ) ||
+              (Array.isArray(res.data.created_by) && res.data.created_by.length > 0
+                ? { ...res.data.created_by[0], job: 'Creator' }
+                : null);
+
+            const actorsToSync = [...castEntries];
+            if (directorEntry && Number.isInteger(Number(directorEntry.id)) && Number(directorEntry.id) > 0 && directorEntry.name) {
+              actorsToSync.push({
+                id: Number(directorEntry.id),
+                name: String(directorEntry.name),
+                profilePath: directorEntry.profile_path || null,
+                character: directorEntry.job === 'Creator' ? 'Creator' : 'Director',
+                department: 'Directing',
+                order: 0,
+              });
+            }
+
+            if (actorsToSync.length > 0) {
+              const mediaTitle =
+                tmdb?.custom_title ||
+                tmdb?._customTitle ||
+                location.state?.item?.customTitle ||
+                location.state?.customTitle ||
+                tmdb?.title ||
+                tmdb?.name ||
+                cleanName ||
+                name;
+              const releaseDateStr = tmdb?.release_date || tmdb?.first_air_date || '';
+              const releaseYr = releaseDateStr ? String(releaseDateStr).slice(0, 4) : (parsedYear || null);
+
+              axios
+                .post(
+                  '/api/actors/sync',
+                  {
+                    openlistPath: actualOpenlistPath,
+                    tmdbId: Number(targetId),
+                    mediaType: isTvMedia ? 'tv' : 'movie',
+                    title: mediaTitle,
+                    posterPath: tmdb?.poster_path || null,
+                    releaseYear: releaseYr,
+                    category: category || null,
+                    actors: actorsToSync,
+                  },
+                  { headers: { Authorization: token } }
+                )
+                .catch(() => {});
+            }
+          }
         })
         .catch(err => {
           console.warn('Credits load notice:', err.message);
@@ -1821,7 +1892,7 @@ export default function Details() {
       isMounted = false;
       clearTimeout(timer);
     };
-  }, [tmdb?.id, tmdb?.tmdb_id, isTvMedia, category, location.state?.item]);
+  }, [tmdb?.id, tmdb?.tmdb_id, isTvMedia, category, location.state?.item, actualOpenlistPath, token, user]);
 
   // Check Watchlist status
   useEffect(() => {

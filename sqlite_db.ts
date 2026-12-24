@@ -47,6 +47,31 @@ export async function initSQLiteDB() {
   try {
     const database = await getDB();
     await database.exec('CREATE TABLE IF NOT EXISTS kv_store (key TEXT PRIMARY KEY, value TEXT)');
+
+    // Relational table mapping actors/crew from Details pages to their available OpenList movie/show paths
+    await database.exec(`
+      CREATE TABLE IF NOT EXISTS actors (
+        actor_id INTEGER NOT NULL,
+        actor_name TEXT NOT NULL,
+        profile_path TEXT,
+        character_name TEXT,
+        department TEXT NOT NULL DEFAULT 'Acting',
+        openlist_path TEXT NOT NULL,
+        normalized_path TEXT NOT NULL,
+        tmdb_id INTEGER,
+        media_type TEXT NOT NULL DEFAULT 'movie',
+        title TEXT,
+        poster_path TEXT,
+        release_year TEXT,
+        category TEXT,
+        cast_order INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (actor_id, normalized_path)
+      )
+    `);
+    await database.exec('CREATE INDEX IF NOT EXISTS idx_actors_actor_id ON actors(actor_id)');
+    await database.exec('CREATE INDEX IF NOT EXISTS idx_actors_normalized_path ON actors(normalized_path)');
+    await database.exec('CREATE INDEX IF NOT EXISTS idx_actors_actor_name ON actors(LOWER(actor_name))');
     
     // Purge old heavy caches as requested by user
     await database.exec('DROP TABLE IF EXISTS details_cache');
@@ -239,3 +264,213 @@ export async function writeSQLiteJSON(key: string, value: any) {
     console.error(`Error writing ${key} to SQLite:`, e);
   }
 }
+
+export interface ActorEntryInput {
+  id: number;
+  name: string;
+  profilePath?: string | null;
+  character?: string | null;
+  department?: string | null;
+  order?: number | null;
+}
+
+export interface ActorMediaInput {
+  openlistPath: string;
+  tmdbId?: number | null;
+  mediaType?: 'movie' | 'tv' | string | null;
+  title?: string | null;
+  posterPath?: string | null;
+  releaseYear?: string | null;
+  category?: string | null;
+}
+
+export interface ActorMediaRow {
+  actor_id: number;
+  actor_name: string;
+  profile_path: string | null;
+  character_name: string | null;
+  department: string;
+  openlist_path: string;
+  normalized_path: string;
+  tmdb_id: number | null;
+  media_type: string;
+  title: string | null;
+  poster_path: string | null;
+  release_year: string | null;
+  category: string | null;
+  cast_order: number;
+  updated_at: number;
+}
+
+export function normalizeActorMediaPath(p: string | null | undefined): string {
+  if (!p || typeof p !== 'string') return '';
+  try {
+    let clean = decodeURIComponent(p).replace(/\\/g, '/').trim();
+    clean = clean.replace(/^\/+|\/+$/g, '');
+    clean = clean.replace(/^home\//i, '');
+    return clean.toLowerCase();
+  } catch {
+    let clean = p.replace(/\\/g, '/').trim();
+    clean = clean.replace(/^\/+|\/+$/g, '');
+    clean = clean.replace(/^home\//i, '');
+    return clean.toLowerCase();
+  }
+}
+
+function sanitizeText(value: unknown, maxLen: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.length > maxLen ? trimmed.slice(0, maxLen) : trimmed;
+}
+
+function sanitizeImagePath(value: unknown): string | null {
+  const cleaned = sanitizeText(value, 512);
+  if (!cleaned) return null;
+  // Block unsafe URL schemes; allow TMDB relative paths (/) or http(s) URLs only
+  if (cleaned.startsWith('/') || /^https?:\/\//i.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+
+export async function upsertActorsForMedia(media: ActorMediaInput, actors: ActorEntryInput[]): Promise<number> {
+  const openlistPath = sanitizeText(media?.openlistPath, 1024);
+  if (!openlistPath) return 0;
+
+  const normalizedPath = normalizeActorMediaPath(openlistPath);
+  if (!normalizedPath || !normalizedPath.includes('/')) return 0;
+
+  const validActors = (Array.isArray(actors) ? actors : [])
+    .filter((a) => a && Number.isInteger(Number(a.id)) && Number(a.id) > 0 && typeof a.name === 'string' && a.name.trim().length > 0)
+    .slice(0, 50);
+
+  if (validActors.length === 0) return 0;
+
+  const deduped = new Map<number, ActorEntryInput>();
+  for (const a of validActors) {
+    const id = Number(a.id);
+    if (!deduped.has(id)) {
+      deduped.set(id, a);
+    } else if ((a.department || 'Acting') === 'Acting' && (deduped.get(id)?.department || 'Acting') !== 'Acting') {
+      deduped.set(id, a);
+    }
+  }
+
+  const tmdbIdNum = Number(media.tmdbId);
+  const tmdbId = Number.isInteger(tmdbIdNum) && tmdbIdNum > 0 ? tmdbIdNum : null;
+  const mediaType = String(media.mediaType || '').toLowerCase() === 'tv' ? 'tv' : 'movie';
+  const title = sanitizeText(media.title, 300);
+  const posterPath = sanitizeImagePath(media.posterPath);
+  const releaseYear = sanitizeText(media.releaseYear, 10);
+  const category = sanitizeText(media.category, 64)?.toUpperCase() || null;
+  const updatedAt = Date.now();
+  const formattedOpenlistPath = openlistPath.startsWith('/') ? openlistPath : `/${openlistPath}`;
+
+  const database = await getDB();
+  let inTransaction = false;
+  try {
+    await database.exec('BEGIN TRANSACTION');
+    inTransaction = true;
+
+    // Replace existing links for this OpenList path so metadata overrides never leave stale actors behind
+    await database.run('DELETE FROM actors WHERE normalized_path = ?', [normalizedPath]);
+
+    const stmt = await database.prepare(`
+      INSERT INTO actors (
+        actor_id, actor_name, profile_path, character_name, department,
+        openlist_path, normalized_path, tmdb_id, media_type, title,
+        poster_path, release_year, category, cast_order, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(actor_id, normalized_path) DO UPDATE SET
+        actor_name = excluded.actor_name,
+        profile_path = excluded.profile_path,
+        character_name = excluded.character_name,
+        department = excluded.department,
+        openlist_path = excluded.openlist_path,
+        tmdb_id = excluded.tmdb_id,
+        media_type = excluded.media_type,
+        title = excluded.title,
+        poster_path = excluded.poster_path,
+        release_year = excluded.release_year,
+        category = excluded.category,
+        cast_order = excluded.cast_order,
+        updated_at = excluded.updated_at
+    `);
+
+    try {
+      let count = 0;
+      for (const [actorId, actor] of deduped.entries()) {
+        const actorName = sanitizeText(actor.name, 200);
+        if (!actorName) continue;
+        const profilePath = sanitizeImagePath(actor.profilePath);
+        const characterName = sanitizeText(actor.character, 200);
+        const department = sanitizeText(actor.department, 64) || 'Acting';
+        const castOrder = Number.isInteger(Number(actor.order)) && Number(actor.order) >= 0 ? Number(actor.order) : count;
+
+        await stmt.run([
+          actorId,
+          actorName,
+          profilePath,
+          characterName,
+          department,
+          formattedOpenlistPath,
+          normalizedPath,
+          tmdbId,
+          mediaType,
+          title,
+          posterPath,
+          releaseYear,
+          category,
+          castOrder,
+          updatedAt
+        ]);
+        count++;
+      }
+      await database.exec('COMMIT');
+      inTransaction = false;
+      return count;
+    } finally {
+      await stmt.finalize();
+    }
+  } catch (err) {
+    if (inTransaction) {
+      try {
+        await database.exec('ROLLBACK');
+      } catch {}
+    }
+    console.error('[SQLite] Error upserting actors for media:', err);
+    throw err;
+  }
+}
+
+export async function getMediaByActor(actorId: number): Promise<ActorMediaRow[]> {
+  if (!Number.isInteger(actorId) || actorId <= 0) return [];
+  const database = await getDB();
+  return database.all<ActorMediaRow[]>(
+    `SELECT * FROM actors
+     WHERE actor_id = ?
+     ORDER BY COALESCE(release_year, '') DESC, COALESCE(title, openlist_path) ASC`,
+    [actorId]
+  );
+}
+
+export async function getActorsByMediaPath(openlistPath: string): Promise<ActorMediaRow[]> {
+  const normalizedPath = normalizeActorMediaPath(openlistPath);
+  if (!normalizedPath) return [];
+  const database = await getDB();
+  return database.all<ActorMediaRow[]>(
+    `SELECT * FROM actors
+     WHERE normalized_path = ?
+     ORDER BY cast_order ASC, actor_name ASC`,
+    [normalizedPath]
+  );
+}
+
+export async function removeActorsForMediaPath(openlistPath: string): Promise<void> {
+  const normalizedPath = normalizeActorMediaPath(openlistPath);
+  if (!normalizedPath) return;
+  const database = await getDB();
+  await database.run('DELETE FROM actors WHERE normalized_path = ?', [normalizedPath]);
+}
+
